@@ -8,6 +8,7 @@ on:
   push:
     branches-ignore:
       - 'l10n_main'
+      - 'minecraft-26.4-ios'
   workflow_dispatch:
 
 jobs:
