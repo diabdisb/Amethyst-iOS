@@ -1,0 +1,117 @@
+diff --git a/Natives/AirLauncherVideoGate.h b/Natives/AirLauncherVideoGate.h
+new file mode 100644
+--- /dev/null
++++ b/Natives/AirLauncherVideoGate.h
+@@ -0,0 +1,11 @@
++#ifndef AIR_LAUNCHER_VIDEO_GATE_H
++#define AIR_LAUNCHER_VIDEO_GATE_H
++#include <stdbool.h>
++
++// Controls only the launcher's optional AVPlayer wallpaper, never game rendering.
++static inline bool AirShouldPlayLauncherVideo(bool videoWallpaper,
++                                               bool appInBackground,
++                                               bool gameOccludesLauncher) {
++    return videoWallpaper && !appInBackground && !gameOccludesLauncher;
++}
++#endif
+diff --git a/Natives/BackgroundManager.m b/Natives/BackgroundManager.m
+--- a/Natives/BackgroundManager.m
++++ b/Natives/BackgroundManager.m
+@@ -7,6 +7,8 @@
+ //
+ 
+ #import "BackgroundManager.h"
++#import "AirLauncherVideoGate.h"
++#import "SurfaceViewController.h"
+ #import "UIKit+GlassSurface.h"   // ★ 液态玻璃材质 + 玻璃质感(高光边)
+ #import "AMEGlassStyle.h"        // ★ [GLASS-STYLE] 界面风格解析层(原生 / 液态玻璃)
+ #import <Photos/Photos.h>
+@@ -157,6 +159,7 @@
+ @end
+ 
+ @interface BackgroundManager ()
++@property (nonatomic) BOOL appInBackground; // UI lifecycle, main thread
+ @property (nonatomic, strong) AVPlayer *videoPlayer;
+ @property (nonatomic, strong) AVPlayerLayer *videoPlayerLayer;
+ @property (nonatomic, weak) UIView *currentBackgroundView;
+@@ -192,6 +195,7 @@
+ - (instancetype)init {
+     self = [super init];
+     if (self) {
++        _appInBackground = UIApplication.sharedApplication.applicationState == UIApplicationStateBackground;
+         [self loadSavedBackground];
+         [self loadUISettings];
+         [self setupNotifications];
+@@ -638,8 +642,8 @@
+     // Add blur effect
+     [self addBlurEffectToContainer:container];
+     
+-    // Start playing
+-    [self.videoPlayer play];
++    // Use the same gate as app foregrounding and the launcher appearance callbacks.
++    [self resumeVideo];
+ }
+ 
+ - (void)addBlurEffectToContainer:(UIView *)container {
+@@ -1266,16 +1270,23 @@
+ 
+ - (void)playerItemDidReachEnd:(NSNotification *)notification {
+     AVPlayerItem *playerItem = notification.object;
+-    [playerItem seekToTime:kCMTimeZero completionHandler:nil];
++    // AVPlayer notifications may arrive off main. Only loop our own live item.
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (playerItem == self.videoPlayer.currentItem) {
++            [playerItem seekToTime:kCMTimeZero completionHandler:nil];
++        }
++    });
+ }
+ 
+ #pragma mark - App Lifecycle
+ 
+ - (void)appDidEnterBackground {
++    self.appInBackground = YES;
+     [self pauseVideo];
+ }
+ 
+ - (void)appWillEnterForeground {
++    self.appInBackground = NO;
+     [self resumeVideo];
+ }
+ 
+@@ -1284,7 +1295,9 @@
+ }
+ 
+ - (void)resumeVideo {
+-    if (self.videoPlayer && self.currentType == BackgroundTypeVideo) {
++    if (!self.videoPlayer) return;
++    if (AirShouldPlayLauncherVideo(self.currentType == BackgroundTypeVideo,
++                                   self.appInBackground, [SurfaceViewController isRunning])) {
+         [self.videoPlayer play];
+     }
+ }
+diff --git a/Natives/ios_uikit_bridge.m b/Natives/ios_uikit_bridge.m
+--- a/Natives/ios_uikit_bridge.m
++++ b/Natives/ios_uikit_bridge.m
+@@ -1,5 +1,6 @@
+ #import "authenticator/BaseAuthenticator.h"
+ #import "AppDelegate.h"
++#import "BackgroundManager.h"
+ #import "SceneDelegate.h"
+ #import "LauncherNavigationController.h"
+ #import "LauncherPreferences.h"
+@@ -262,6 +263,7 @@
+             [window resignKeyWindow];
+             window.alpha = 1;
+             window.rootViewController = [[SurfaceViewController alloc] initWithMetadata:metadata];
++            [[BackgroundManager sharedManager] pauseVideo];
+             [window makeKeyAndVisible];
+             // ★ [GAME-LANDSCAPE] 游戏曲面已接管根 ⇒ 再确认一次锁（幂等）：与 returnToSplitView 的 Exit 成对。
+             AmeGameLandscapeLockEnter();
+@@ -304,6 +306,7 @@
+                 window.rootViewController = [[LauncherSplitViewController alloc] initWithStyle:UISplitViewControllerStyleDoubleColumn];
+             }
+             [window makeKeyAndVisible];
++            [[BackgroundManager sharedManager] resumeVideo];
+             // ★ [GAME-LANDSCAPE] 根已换回启动器 ⇒ 这一刻再调一次 Exit（幂等）：
+             //   此刻根 VC 已允许竖屏，geometry 请求才真正生效 ⇒ 设备竖持就立刻转回竖屏。
+             AmeGameLandscapeLockExit();

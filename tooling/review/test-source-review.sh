@@ -11,6 +11,12 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 fi
 python3 "$tooling/input/test_input_lifecycle.py" .
 python3 "$tooling/followups/test_text_delivery.py" .
+python3 "$tooling/followups/test_pack_path_isolation.py" .
+python3 "$tooling/followups/test_launcher_wallpaper_idle.py" .
+python3 "$tooling/followups/test_migration_verifier.py" .
+python3 tests/test_air_world_publish.py
+python3 "$tooling/followups/test-sdl-vulkan-presentation.py" . --coalesced
+
 python3 "$tooling/input/test_session_resume.py" .
 python3 scripts/mobile_controls/test_shift_click.py .
 python3 scripts/mobile_controls/test_air_touch_cancel.py Natives/SurfaceViewController.m

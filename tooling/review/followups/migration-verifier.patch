@@ -1,0 +1,55 @@
+diff --git a/Natives/VersionDataMigration.m b/Natives/VersionDataMigration.m
+index 02f183f..3f62e89 100644
+--- a/Natives/VersionDataMigration.m
++++ b/Natives/VersionDataMigration.m
+@@ -78,26 +78,31 @@ static BOOL ameVDMVerifiedSource(NSString *src, NSString *dst, BOOL sourceDir) {
+     if (!sourceDir) return ameVDMSameContent(src,dst);
+     if (![ameVDMAttrs(src)[NSFileType] isEqualToString:NSFileTypeDirectory] ||
+         ![ameVDMAttrs(dst)[NSFileType] isEqualToString:NSFileTypeDirectory]) return NO;
+-    NSURL *base = [NSURL fileURLWithPath:src isDirectory:YES];
+-    __block BOOL readable = YES;
+-    NSDirectoryEnumerator<NSURL *> *scan = [fm enumeratorAtURL:base
+-        includingPropertiesForKeys:nil options:0 errorHandler:^BOOL(NSURL *url, NSError *error) {
+-            readable = NO;
+-            return NO;
+-        }];
+-    if (!scan) return NO;
+-    for (NSURL *entry in scan) {
+-        NSString *prefix = [base.path stringByAppendingString:@"/"];
+-        NSString *path = entry.path;
+-        if (![path hasPrefix:prefix]) return NO;
+-        NSString *relative = [path substringFromIndex:prefix.length];
+-        NSString *target = [dst stringByAppendingPathComponent:relative];
+-        if (ameVDMIsHiddenRel(relative)) return NO; // deliberately not in the visible migration plan
+-        if ([ameVDMAttrs(path)[NSFileType] isEqualToString:NSFileTypeDirectory]) {
+-            if (![ameVDMAttrs(target)[NSFileType] isEqualToString:NSFileTypeDirectory]) return NO;
+-        } else if (!ameVDMSameContent(path,target)) return NO;
++    // Use names relative to the directory we opened. An absolute URL from
++    // Foundation can spell the same parent differently (e.g. /var vs
++    // /private/var, or the real path behind the launcher's game-directory alias).
++    // Only descend into verified directories. Enumeration failure preserves source.
++    NSMutableArray<NSString *> *pending = [NSMutableArray arrayWithObject:@""];
++    while (pending.count) {
++        @autoreleasepool {
++            NSString *dir = pending.lastObject;
++            [pending removeLastObject];
++            NSString *sourceDirPath = dir.length ? [src stringByAppendingPathComponent:dir] : src;
++            NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:sourceDirPath error:NULL];
++            if (!names) return NO;
++            for (NSString *name in names) {
++                if (ameVDMIsHiddenRel(name)) return NO; // deliberately not in the visible migration plan
++                NSString *relative = dir.length ? [dir stringByAppendingPathComponent:name] : name;
++                NSString *path = [src stringByAppendingPathComponent:relative];
++                NSString *target = [dst stringByAppendingPathComponent:relative];
++                if ([ameVDMAttrs(path)[NSFileType] isEqualToString:NSFileTypeDirectory]) {
++                    if (![ameVDMAttrs(target)[NSFileType] isEqualToString:NSFileTypeDirectory]) return NO;
++                    [pending addObject:relative];
++                } else if (!ameVDMSameContent(path, target)) return NO;
++            }
++        }
+     }
+-    return readable;
++    return YES;
+ }
+ 
+ /// 把 stage 树里每个文件（含文件项本身）的 mtime 对齐到源，保证后续一致判定稳定。

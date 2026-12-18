@@ -67,3 +67,30 @@ of measured rendering performance.
 - Independent read-only review identified additional world-import,
   migration, profile fallback and Vulkan concerns. Those are not claimed
   closed by these changes.
+
+## Overnight validation candidate
+
+- [World import](source-review/WORLD-IMPORT.md): local and online imports stage
+  the new world separately. A same-name save is preserved rather than
+  overwritten. Host fixtures passed for flat and wrapped worlds, concurrent
+  duplicates, publication failure and interruption. Real on-device ZIP and
+  storage behavior remain unverified.
+- World, data pack and resource pack menus now resolve the saved profile and
+  have no shared-folder fallback for a missing named profile. An isolated
+  profile with no folder stays empty rather than listing the shared folder.
+  This complements the saved-key fix for renames. Source contracts passed.
+- A migration verifier walks relative directory names so normal aliases of the
+  same root do not depend on identical absolute text. POSIX fixture passed;
+  the Foundation fixture requires the macOS workflow.
+- [Wallpaper idle](source-review/WALLPAPER-IDLE.md): custom launcher video
+  stops under Minecraft and does not restart on a foreground switch until
+  the launcher owns the window again. Gate and hook tests passed. No change
+  to game FPS cap, render resolution, shader settings or Java heap; device
+  power, thermals and memory were not measured.
+- Native SDL Vulkan now retains the SDL-owned view rather than applying the
+  launcher GL view-hide routine to it. This is narrower than all Vulkan
+  rendering. The resolution check also coalesces repeated events into one
+  queued main-thread check without changing its target, retry count, or
+  frame settings. Host tests passed for route changes and 1,000 queued
+  attempts; actual first frame, shader pack, visual quality and performance
+  still require the iPhone.

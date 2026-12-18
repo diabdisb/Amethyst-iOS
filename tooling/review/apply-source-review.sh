@@ -10,7 +10,10 @@ for patch in \
     native/native-data.patch packs/legacy-pack-safety.patch \
     mods/legacy-mod-updater.patch mods/mod-metadata.patch input/input-lifecycle.patch \
     java/java-runtime-account.patch packs/pack-export-identity.patch \
-    followups/profile-paths.patch followups/text-delivery.patch followups/osmesa-owned-present.patch; do
+    followups/profile-paths.patch followups/text-delivery.patch followups/osmesa-owned-present.patch \
+    followups/pack-path-isolation.patch followups/world-import.patch \
+    followups/launcher-wallpaper-idle.patch followups/migration-verifier.patch \
+    followups/sdl-vulkan-presentation.patch followups/sdl-vulkan-resolution-coalesce.patch; do
     git apply --check "$tooling/$patch"
     git apply "$tooling/$patch"
 done

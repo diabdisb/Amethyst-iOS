@@ -1,0 +1,537 @@
+diff --git a/Natives/WorldService.m b/Natives/WorldService.m
+--- a/Natives/WorldService.m
++++ b/Natives/WorldService.m
+@@ -6,7 +6,7 @@
+ //  世界存档服务实现，结构参照 ResourcePackService/DataPackService
+ //  API 签名统一使用 NSString *profileName
+ //  使用 defaultSessionConfiguration + NSURLSessionDownloadTask 提升下载效率和速度
+-//  实现健壮解压逻辑：检测 zip 内是否含顶层目录，若无则创建子目录再解压
++//  Import into a private staging directory and publish only a complete world.
+ //
+ 
+ #import "WorldService.h"
+@@ -15,6 +15,10 @@
+ #import "PLProfiles.h"
+ #import "WorldItem.h"
+ #import "UZKArchive.h"
++#import "AirPackRequirements.h"
++#import "AirWorldPublish.h"
++#include <fcntl.h>
++#include <unistd.h>
+ #import "DownloadTaskManager.h"
+ #import "DownloadTaskItem.h"
+ #import "PLTaskStages.h"
+@@ -210,110 +214,159 @@
+     return [[NSFileManager defaultManager] removeItemAtPath:item.filePath error:error];
+ }
+ 
+-#pragma mark - 健壮解压逻辑
+-
+-// 检测 zip 内是否存在顶层目录（即所有条目都以同一个目录名开头）
+-// 若存在，返回该顶层目录名；否则返回 nil（说明 zip 直接散装了 level.dat 等文件）
+-- (nullable NSString *)detectTopLevelDirectoryInZip:(NSString *)zipPath {
+-    NSError *err = nil;
+-    UZKArchive *archive = [[UZKArchive alloc] initWithPath:zipPath error:&err];
+-    if (!archive || err) return nil;
+-
+-    NSArray<NSString *> *fileNames = [archive listFilenames:&err];
+-    if (!fileNames || fileNames.count == 0) return nil;
+-
+-    NSMutableSet<NSString *> *topLevels = [NSMutableSet set];
+-    for (NSString *name in fileNames) {
+-        if (name.length == 0) continue;
+-        // 跳过 macOS 元数据文件（如 __MACOSX/...）
+-        if ([name hasPrefix:@"__MACOSX/"]) continue;
+-        // 取第一段作为顶层目录候选
+-        NSString *firstComponent = [name componentsSeparatedByString:@"/"].firstObject;
+-        if (firstComponent.length == 0) continue;
+-        [topLevels addObject:firstComponent];
+-    }
+-
+-    // 仅当所有条目共享同一个顶层目录时，才认为 zip 内有顶层目录
+-    if (topLevels.count == 1) {
+-        return [topLevels anyObject];
+-    }
+-    return nil;
+-}
+-
+-// 健壮解压：
+-// - 若 zip 内有顶层目录，直接解压到 saves/
+-// - 若 zip 内无顶层目录（散装），先用世界名创建子目录，再解压到该子目录
+-// - worldName 用于无顶层目录时命名新世界目录
++#pragma mark - Staged world import
++
++static NSError *AirWorldArchiveError(NSString *reason) {
++    return [NSError errorWithDomain:@"WorldServiceError" code:5
++                           userInfo:@{NSLocalizedDescriptionKey:reason}];
++}
++
++static NSError *AirWorldDiskError(int code, NSString *path) {
++    return [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:@{NSFilePathErrorKey:path}];
++}
++
++static NSString *AirWorldEntryPath(UZKFileInfo *entry) {
++    NSString *path = entry.filename;
++    if (entry.isDirectory && [path hasSuffix:@"/"]) path = [path substringToIndex:path.length-1];
++    return path;
++}
++
++static BOOL AirWorldSkipMetadata(NSString *path) {
++    for (NSString *part in [path componentsSeparatedByString:@"/"]) {
++        if ([part isEqual:@"__MACOSX"] || [part isEqual:@".DS_Store"] || [part hasPrefix:@"._"]) return YES;
++    }
++    return NO;
++}
++
++static BOOL AirWorldCopyEntry(UZKArchive *archive, UZKFileInfo *entry,
++                              NSString *destination, NSError **error) {
++    // Create ordinary files only. A ZIP never supplies link or filesystem metadata.
++    int fd = open(destination.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL, 0600);
++    if (fd < 0) {
++        if (error) *error = AirWorldDiskError(errno, destination);
++        return NO;
++    }
++    __block int writeFailure = 0;
++    __block unsigned long long bytesWritten = 0;
++    NSError *zipError = nil;
++    BOOL readOK = NO;
++    @try {
++        readOK = [archive extractBufferedDataFromFile:entry.filename error:&zipError
++                             action:^(NSData *chunk, CGFloat percentDecompressed) {
++            (void)percentDecompressed;
++            if (writeFailure) return;
++            if (chunk.length > entry.uncompressedSize - bytesWritten) {
++                writeFailure = EIO;
++                return;
++            }
++            const unsigned char *cursor = chunk.bytes;
++            size_t remaining = chunk.length;
++            while (remaining) {
++                ssize_t count = write(fd, cursor, remaining);
++                if (count < 0 && errno == EINTR) continue;
++                if (count <= 0) { writeFailure = count < 0 ? errno : EIO; return; }
++                cursor += count;
++                remaining -= (size_t)count;
++                bytesWritten += (unsigned long long)count;
++            }
++        }];
++    } @finally {
++        if (close(fd) != 0 && !writeFailure) writeFailure = errno;
++    }
++    if (!readOK || zipError || writeFailure || bytesWritten != entry.uncompressedSize) {
++        if (error) *error = writeFailure ? AirWorldDiskError(writeFailure, destination) :
++            (zipError ?: AirWorldArchiveError(@"A world file could not be fully extracted."));
++        return NO;
++    }
++    return YES;
++}
++
+ - (BOOL)extractWorldZipAt:(NSString *)zipPath
+-                toSavesDir:(NSString *)savesDir
+-                worldName:(NSString *)worldName
+-                    error:(NSError **)error {
+-    NSFileManager *fm = [NSFileManager defaultManager];
+-
+-    NSString *topLevelDir = [self detectTopLevelDirectoryInZip:zipPath];
+-    NSString *extractTargetDir = nil;
+-    NSString *finalWorldDir = nil;
+-
+-    if (topLevelDir) {
+-        // zip 内有顶层目录，直接解压到 saves/
+-        extractTargetDir = savesDir;
+-        finalWorldDir = [savesDir stringByAppendingPathComponent:topLevelDir];
+-    } else {
+-        // zip 内无顶层目录，需要创建子目录后再解压
+-        NSString *baseName = worldName.length > 0 ? worldName : [zipPath lastPathComponent];
+-        // 去除可能的 .zip 后缀
+-        if ([baseName.lowercaseString hasSuffix:@".zip"]) {
+-            baseName = [baseName substringToIndex:baseName.length - @".zip".length];
+-        }
+-        // 若 saves/<baseName> 已存在，则追加数字后缀避免覆盖
+-        NSString *candidate = [savesDir stringByAppendingPathComponent:baseName];
+-        NSInteger suffix = 1;
+-        while ([fm fileExistsAtPath:candidate]) {
+-            candidate = [savesDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%ld", baseName, (long)suffix]];
+-            suffix++;
+-        }
+-        extractTargetDir = candidate;
+-        finalWorldDir = candidate;
+-
+-        // 创建目标子目录
+-        NSError *createError = nil;
+-        if (![fm createDirectoryAtPath:extractTargetDir withIntermediateDirectories:YES attributes:nil error:&createError]) {
+-            if (error) *error = createError;
++              toSavesDir:(NSString *)savesDir
++               worldName:(NSString *)worldName
++                   error:(NSError **)error {
++    NSError *failure = nil;
++    UZKArchive *archive = [[UZKArchive alloc] initWithPath:zipPath error:&failure];
++    NSArray<UZKFileInfo *> *entries = archive && !failure ? [archive listFileInfo:&failure] : nil;
++    if (!entries.count || failure) {
++        if (error) *error = failure ?: AirWorldArchiveError(@"The ZIP contains no readable files.");
++        return NO;
++    }
++
++    // Identify a world by its actual level.dat location, not the number of unrelated
++    // top-level entries. This accepts flat saves, wrapped saves, and archive readmes.
++    NSString *worldRoot = nil;
++    for (UZKFileInfo *entry in entries) {
++        NSString *path = AirWorldEntryPath(entry);
++        if (AirWorldSkipMetadata(path)) continue;
++        if (!AirPackRelativePath(path)) {
++            if (error) *error = AirWorldArchiveError(@"The world ZIP contains an invalid entry path.");
+             return NO;
+         }
+-    }
+-
+-    // 使用 UnzipKit 解压到目标目录
+-    NSError *archiveError = nil;
+-    UZKArchive *archive = [[UZKArchive alloc] initWithPath:zipPath error:&archiveError];
+-    if (!archive || archiveError) {
+-        if (error) *error = archiveError;
++        if (!entry.isDirectory && [path.lastPathComponent isEqual:@"level.dat"]) {
++            if (worldRoot || !entry.uncompressedSize) {
++                if (error) *error = AirWorldArchiveError(@"Choose a ZIP containing one world with a nonempty level.dat.");
++                return NO;
++            }
++            worldRoot = [path isEqual:@"level.dat"] ? @"" : path.stringByDeletingLastPathComponent;
++        }
++    }
++    if (!worldRoot) {
++        if (error) *error = AirWorldArchiveError(@"No level.dat was found. Choose a Minecraft Java world ZIP.");
+         return NO;
+     }
+ 
+-    NSError *extractError = nil;
+-    BOOL success = [archive extractFilesTo:extractTargetDir overwrite:YES error:&extractError];
+-    if (!success || extractError) {
+-        if (error) *error = extractError;
+-        // 解压失败时若我们创建了子目录，清理掉空目录
+-        if (!topLevelDir && [fm fileExistsAtPath:extractTargetDir]) {
+-            NSArray<NSString *> *leftover = [fm contentsOfDirectoryAtPath:extractTargetDir error:nil];
+-            if (leftover.count == 0) {
+-                [fm removeItemAtPath:extractTargetDir error:nil];
+-            }
+-        }
++    NSString *baseName = worldRoot.length ? worldRoot.lastPathComponent : worldName;
++    if ([baseName.lowercaseString hasSuffix:@".zip"]) baseName = [baseName stringByDeletingPathExtension];
++    baseName = [baseName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
++    if (!AirPackRelativePath(baseName) || [baseName containsString:@"/"] || [baseName hasPrefix:@"."] ||
++        [baseName lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 230) baseName = @"Imported World";
++
++    char stagePath[PATH_MAX];
++    int stageFailure = AirWorldCreateStage(savesDir.fileSystemRepresentation, stagePath);
++    if (stageFailure) {
++        if (error) *error = AirWorldDiskError(stageFailure, savesDir);
+         return NO;
+     }
+ 
+-    // 校验解压结果：必须存在 level.dat（可能在 finalWorldDir 直接下，也可能在更深一层）
+-    NSString *levelDatCheck = [finalWorldDir stringByAppendingPathComponent:@"level.dat"];
+-    if (![fm fileExistsAtPath:levelDatCheck]) {
+-        // 有些 zip 即使有顶层目录，level.dat 可能还在更深层。这里只做日志，不阻断
+-        NSLog(@"[WorldService] warning: level.dat not found at %@ after extraction", finalWorldDir);
+-    }
+-
+-    NSLog(@"[WorldService] world extracted to: %@", finalWorldDir);
+-    return YES;
++    NSFileManager *fm = NSFileManager.defaultManager;
++    NSString *stage = [fm stringWithFileSystemRepresentation:stagePath length:strlen(stagePath)];
++    NSString *payload = [stage stringByAppendingPathComponent:@"payload"];
++    NSString *prefix = worldRoot.length ? [worldRoot stringByAppendingString:@"/"] : @"";
++    @try {
++        if (![fm createDirectoryAtPath:payload withIntermediateDirectories:NO attributes:nil error:&failure]) {
++            if (error) *error = failure;
++            return NO;
++        }
++        for (UZKFileInfo *entry in entries) {
++            @autoreleasepool {
++                NSString *path = AirWorldEntryPath(entry);
++                if (AirWorldSkipMetadata(path) || (prefix.length && ![path hasPrefix:prefix])) continue;
++                NSString *relative = [path substringFromIndex:prefix.length];
++                if (!relative.length) continue;
++                NSString *target = [payload stringByAppendingPathComponent:relative];
++                NSString *parent = entry.isDirectory ? target : target.stringByDeletingLastPathComponent;
++                if (![fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:&failure] ||
++                    (!entry.isDirectory && !AirWorldCopyEntry(archive, entry, target, &failure))) {
++                    if (error) *error = failure;
++                    return NO;
++                }
++            }
++        }
++        char published[PATH_MAX];
++        int publishFailure = AirWorldPublish(payload.fileSystemRepresentation, savesDir.fileSystemRepresentation,
++                                             baseName.fileSystemRepresentation, published);
++        if (publishFailure) {
++            if (error) *error = AirWorldDiskError(publishFailure, savesDir);
++            return NO;
++        }
++        NSLog(@"[WorldService] world published: %s", published);
++        return YES;
++    } @finally {
++        // Delete only the staging wrapper we own. After publication its payload is
++        // no longer there. If the process is killed, the hidden wrapper is not a world.
++        [fm removeItemAtPath:stage error:nil];
++    }
+ }
+ 
+ #pragma mark - 在线世界下载（含健壮解压）
+@@ -357,9 +410,10 @@
+     NSURLSessionDownloadTask *task = [self.downloadSession downloadTaskWithURL:url];
+     self.downloadCompletionHandlers[task] = completion;
+     self.downloadDestinationPaths[task] = destinationPath;
+-    // 用 taskDescription 暂存世界名和 saves 目录（用于解压阶段）
+-    // 格式："worldName\nsavesFolder"
+-    task.taskDescription = [NSString stringWithFormat:@"%@\n%@", worldNameForExtract, savesFolder];
++    NSData *importContext = [NSJSONSerialization dataWithJSONObject:
++        @{@"worldName":worldNameForExtract ?: @"Imported World", @"savesFolder":savesFolder} options:0 error:nil];
++    NSString *importDescription = [[NSString alloc] initWithData:importContext encoding:NSUTF8StringEncoding];
++    task.taskDescription = importDescription;
+     if (progress) {
+         NSProgress *progressObj = [NSProgress progressWithTotalUnitCount:-1];
+         progressObj.kind = NSProgressKindFile;
+@@ -394,6 +448,7 @@
+         NSURL *retryURL = [NSURL URLWithString:taskItemRef.downloadURL] ?: url;
+         if (!retryURL) return nil;
+         NSURLSessionDownloadTask *newTask = [strongSelf.downloadSession downloadTaskWithURL:retryURL];
++        newTask.taskDescription = importDescription;
+         strongSelf.downloadCompletionHandlers[newTask] = capturedCompletion;
+         strongSelf.downloadDestinationPaths[newTask] = capturedDestPath;
+         if (capturedProgress) {
+@@ -613,15 +668,13 @@
+     // 且解压失败时任务已无法反映为失败。改为解压完成后才进终态（期间维持 Downloading，
+     // progress 由 manager 封顶 0.99，UI 显示 99%）。
+ 
+-    // 解析 taskDescription：worldName 与 savesFolder
+-    NSString *worldName = nil;
+-    NSString *savesFolder = nil;
+-    if (taskDescription.length > 0) {
+-        NSArray<NSString *> *parts = [taskDescription componentsSeparatedByString:@"\n"];
+-        if (parts.count >= 1) worldName = parts[0];
+-        if (parts.count >= 2) savesFolder = parts[1];
+-    }
+-    if (!savesFolder) {
++    NSData *descriptionData = [taskDescription dataUsingEncoding:NSUTF8StringEncoding];
++    id context = descriptionData ? [NSJSONSerialization JSONObjectWithData:descriptionData options:0 error:nil] : nil;
++    NSString *worldName = [context isKindOfClass:NSDictionary.class] &&
++        [context[@"worldName"] isKindOfClass:NSString.class] ? context[@"worldName"] : nil;
++    NSString *savesFolder = [context isKindOfClass:NSDictionary.class] &&
++        [context[@"savesFolder"] isKindOfClass:NSString.class] ? context[@"savesFolder"] : nil;
++    if (!savesFolder.isAbsolutePath) {
+         // 无 saves 目录信息，回退：删除临时 zip 并报错
+         [fm removeItemAtPath:destinationPath error:nil];
+         dispatch_async(dispatch_get_main_queue(), ^{
+diff --git a/Natives/AirWorldPublish.h b/Natives/AirWorldPublish.h
+new file mode 100644
+--- /dev/null
++++ b/Natives/AirWorldPublish.h
+@@ -0,0 +1,54 @@
++#pragma once
++#include <errno.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#if defined(__linux__)
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
++// Keep staging on the target volume. The additional "payload" directory below the
++// hidden wrapper keeps a partially extracted level.dat out of the live world list.
++static inline int AirWorldCreateStage(const char *saves, char stage[PATH_MAX]) {
++    int length = snprintf(stage, PATH_MAX, "%s/.air-world-XXXXXX", saves);
++    if (length < 0 || length >= PATH_MAX) return ENAMETOOLONG;
++    return mkdtemp(stage) ? 0 : errno;
++}
++
++static inline int AirWorldRenameExclusive(const char *source, const char *target) {
++#if defined(__APPLE__)
++    return renamex_np(source, target, RENAME_EXCL);
++#elif defined(__linux__)
++    return renameat2(AT_FDCWD, source, AT_FDCWD, target, RENAME_NOREPLACE);
++#else
++    (void)source; (void)target;
++    errno = ENOTSUP;
++    return -1;
++#endif
++}
++
++// Return an errno value. Retrying an occupied name is safe even if a different
++// import creates it concurrently; never fall back to ordinary replace-capable rename.
++static inline int AirWorldPublish(const char *payload, const char *saves, const char *name,
++                                  char published[PATH_MAX]) {
++    if (!name || !*name || name[0] == '.' || strchr(name, '/') ||
++        strchr(name, '\\')) return EINVAL;
++    char level[PATH_MAX];
++    int length = snprintf(level, sizeof(level), "%s/level.dat", payload);
++    if (length < 0 || (size_t)length >= sizeof(level)) return ENAMETOOLONG;
++    struct stat status;
++    if (lstat(level, &status) != 0) return errno;
++    if (!S_ISREG(status.st_mode) || status.st_size == 0) return EINVAL;
++    for (unsigned suffix = 0; suffix < 10000; ++suffix) {
++        length = suffix ? snprintf(published, PATH_MAX, "%s/%s_%u", saves, name, suffix)
++                        : snprintf(published, PATH_MAX, "%s/%s", saves, name);
++        if (length < 0 || length >= PATH_MAX) return ENAMETOOLONG;
++        if (AirWorldRenameExclusive(payload, published) == 0) return 0;
++        int failure = errno;
++        if (failure != EEXIST && failure != ENOTEMPTY) return failure;
++    }
++    return EEXIST;
++}
+diff --git a/tests/air_world_publish_cli.c b/tests/air_world_publish_cli.c
+new file mode 100644
+--- /dev/null
++++ b/tests/air_world_publish_cli.c
+@@ -0,0 +1,21 @@
++#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
++#define _DARWIN_C_SOURCE 1
++#elif defined(__linux__) && !defined(_GNU_SOURCE)
++#define _GNU_SOURCE 1
++#endif
++#include "AirWorldPublish.h"
++
++int main(int argc, char **argv) {
++    char path[PATH_MAX];
++    int failure = EINVAL;
++    if (argc == 3 && !strcmp(argv[1], "stage"))
++        failure = AirWorldCreateStage(argv[2], path);
++    if (argc == 5 && !strcmp(argv[1], "publish"))
++        failure = AirWorldPublish(argv[2], argv[3], argv[4], path);
++    if (failure) {
++        fprintf(stderr, "%s\n", strerror(failure));
++        return 1;
++    }
++    puts(path);
++    return 0;
++}
+diff --git a/tests/test_air_world_publish.py b/tests/test_air_world_publish.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_air_world_publish.py
+@@ -0,0 +1,124 @@
++"""Portable save-publication fixtures; Python provides ZIP decoding, not the iOS archive adapter."""
++import concurrent.futures
++import gzip
++import os
++from pathlib import Path
++import signal
++import subprocess
++import sys
++import tempfile
++import zipfile
++
++ROOT = Path(__file__).resolve().parents[1]
++# A small structural NBT fixture: unnamed compound with an empty Data compound.
++LEVEL = gzip.compress(b"\x0a\x00\x00\x0a\x00\x04Data\x00\x00", mtime=0)
++
++def verify_wiring():
++    s = (ROOT / "Natives/WorldService.m").read_text()
++    helper = s.split("- (BOOL)extractWorldZipAt:", 1)[1].split("#pragma mark -", 1)[0]
++    assert "listFileInfo:" in helper and 'isEqual:@"level.dat"' in helper and "if (!worldRoot)" in helper
++    assert "AirPackRelativePath" in helper
++    assert "extractFilesTo:" not in helper and "overwrite:YES" not in helper
++    assert helper.index("AirWorldCreateStage") < helper.index("AirWorldCopyEntry") < helper.index("AirWorldPublish(")
++    assert 'stringByAppendingPathComponent:@"payload"' in helper
++    assert "@finally" in helper and "removeItemAtPath:stage" in helper
++    assert "extractBufferedDataFromFile:" in s and "bytesWritten != entry.uncompressedSize" in s
++    assert "O_EXCL" in s
++    assert s.count("[self extractWorldZipAt:") == 2  # Files picker and online World downloads.
++    assert "newTask.taskDescription = importDescription;" in s
++
++def run_fixtures(root):
++    tool = root / "publish"
++    subprocess.run([os.environ.get("CC", "cc"), "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic",
++                    "-I", ROOT / "Natives", ROOT / "tests/air_world_publish_cli.c", "-o", tool], check=True)
++
++    def cli(*args, check=True):
++        return subprocess.run([tool, *args], check=check, text=True, capture_output=True)
++
++    def visible(dir):
++        return sorted(d.name for d in dir.iterdir() if d.is_dir() and (d / "level.dat").is_file())
++
++    def stage():
++        d = Path(cli("stage", saves).stdout.strip())
++        assert d.parent == saves and d.name.startswith(".air-world-")
++        payload = d / "payload"
++        payload.mkdir()
++        return payload
++
++    def zip_fixture(name, prefix):
++        archive = root / (name + ".zip")
++        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
++            z.writestr(prefix + "level.dat", LEVEL)
++            z.writestr(prefix + "region/r.0.0.mca", name.encode())
++            if prefix:
++                z.writestr("README.txt", "An ordinary bundled readme.")
++        return archive
++
++    def unpack_fixture(file, prefix):
++        p = stage()
++        with zipfile.ZipFile(file) as z:
++            for file in z.namelist():
++                if not file.startswith(prefix):
++                    continue
++                target = p / file[len(prefix):]
++                target.parent.mkdir(parents=True, exist_ok=True)
++                target.write_bytes(z.read(file))
++        return p
++
++    saves = root / "saves"
++    saves.mkdir()
++    original = saves / "Orchard"
++    original.mkdir()
++    (original / "level.dat").write_bytes(LEVEL + b"original")
++    (original / "note").write_bytes(b"untouched")
++    occupied_empty = saves / "Orchard_1"
++    occupied_empty.mkdir() # Must also preserve an existing empty directory.
++    wrapped = zip_fixture("wrapped", "Orchard/")
++    flat = zip_fixture("flat", "")
++    staged = [unpack_fixture(wrapped, "Orchard/"), unpack_fixture(flat, "")]
++    assert visible(saves) == ["Orchard"]
++    assert os.stat(staged[0]).st_dev == os.stat(saves).st_dev
++    with concurrent.futures.ThreadPoolExecutor(2) as pool:
++        results = list(pool.map(lambda p: Path(cli("publish", p, saves, "Orchard").stdout.strip()), staged))
++    assert {p.name for p in results} == {"Orchard_2", "Orchard_3"}
++    assert {(p / "region/r.0.0.mca").read_bytes() for p in results} == {b"wrapped", b"flat"}
++    assert all((p / "level.dat").read_bytes() == LEVEL for p in results)
++    assert all(not p.exists() for p in staged)
++    assert occupied_empty.is_dir() and not list(occupied_empty.iterdir())
++    assert (original / "note").read_bytes() == b"untouched"
++    assert (original / "level.dat").read_bytes() == LEVEL + b"original"
++
++    # A missing complete save or a real ENOTDIR publication failure must not
++    # consume the staging data or change the original. No disk exhaustion needed.
++    missing = stage()
++    (missing / "started").write_text("The unzip stopped before level.dat.")
++    assert cli("publish", missing, saves, "Orchard", check=False).returncode
++    assert missing.is_dir()
++    good = unpack_fixture(flat, "")
++    bad_dst = root / "ordinary-file"
++    bad_dst.write_bytes(b"keep")
++    assert cli("publish", good, bad_dst, "Orchard", check=False).returncode
++    assert (good / "level.dat").is_file() and bad_dst.read_bytes() == b"keep"
++
++    # Interrupt the producer after a file is staged but before it can publish.
++    before = visible(saves)
++    p = stage()
++    child = subprocess.Popen([sys.executable, "-c",
++        "import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_bytes(b'half'); print('ready',flush=True); time.sleep(60)",
++        str(p / "level.dat")], stdout=subprocess.PIPE, text=True)
++    try:
++        assert child.stdout.readline().strip() == "ready"
++        child.send_signal(signal.SIGTERM)
++        assert child.wait(timeout=5) == -signal.SIGTERM
++    finally:
++        if child.poll() is None:
++            child.kill()
++            child.wait()
++    assert visible(saves) == before and (p / "level.dat").read_bytes() == b"half"
++    assert (original / "note").read_bytes() == b"untouched"
++
++if __name__ == "__main__":
++    verify_wiring()
++    with tempfile.TemporaryDirectory(prefix="air-world-fixtures-") as path:
++        run_fixtures(Path(path))
++    print("PASS: staged flat/wrapped fixture, concurrent duplicates, publication failure and interruption")

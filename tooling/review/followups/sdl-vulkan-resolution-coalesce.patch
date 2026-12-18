@@ -1,0 +1,45 @@
+--- a/Natives/sdl3_hook.m
++++ b/Natives/sdl3_hook.m
+@@ -2358,18 +2358,21 @@
+ //     因此默认分辨率时本函数恒为空操作
+ //   - 命中或确认一致后即自锁，不再重复执行
+ static void ame_applyLauncherResolutionToSDLLayer(void) {
+-    static int budget = 900;   // 约十几秒的事件轮询；命中即停
+-    if (budget <= 0) return;
+-    if (!ame_sdlVulkanWindowActive()) return;
+-
+-    // 本函数要读 UIView / CALayer，只能在主线程执行。
++    static atomic_int budget = 900;
++    static atomic_flag pending = ATOMIC_FLAG_INIT;
++    if (atomic_load(&budget) <= 0 || !ame_sdlVulkanWindowActive()) return;
++
++    // PollEvent may run many times while UIKit is busy. Keep one pending check,
++    // leaving the existing main-thread geometry calculation and limit intact.
+     if (![NSThread isMainThread]) {
++        if (atomic_flag_test_and_set(&pending)) return;
+         dispatch_async(dispatch_get_main_queue(), ^{
+             ame_applyLauncherResolutionToSDLLayer();
++            atomic_flag_clear(&pending);
+         });
+         return;
+     }
+-    budget--;
++    atomic_fetch_sub(&budget, 1);
+ 
+     int tw = 0, th = 0;
+     if (!ame_eglSurfacePixelSizeFromUIKit(&tw, &th) || tw <= 0 || th <= 0) return;
+@@ -2380,12 +2383,12 @@
+ 
+     CGSize cur = [[layer valueForKey:@"drawableSize"] CGSizeValue];
+     if (fabs(cur.width - (CGFloat)tw) <= 2.0 && fabs(cur.height - (CGFloat)th) <= 2.0) {
+-        budget = 0;   // 已一致（含 100% 分辨率下的 1px 取整差），收工
++        atomic_store(&budget, 0);   // drawable already matches
+         return;
+     }
+     [layer setValue:[NSValue valueWithCGSize:CGSizeMake((CGFloat)tw, (CGFloat)th)]
+              forKey:@"drawableSize"];
+-    budget = 0;
++    atomic_store(&budget, 0);
+     NSLog(@"[SDLHook] Vulkan resolution: SDL render layer %.0fx%.0f -> %dx%d "
+           @"(launcher video.resolution)", cur.width, cur.height, tw, th);
+ }

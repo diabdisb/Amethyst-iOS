@@ -1,0 +1,257 @@
+--- a/Natives/utils.h
++++ b/Natives/utils.h
+@@ -567,6 +567,7 @@
+ 
+ // 生效的 gameDir 绝对路径（POJAV_GAME_DIR + 上面的子路径）。
+ NSString *amePCLVersionGameDirAbsolute(NSDictionary *prof, NSString *concreteVersionId);
++NSString * _Nullable amePCLContentGameDirForSavedProfile(NSString * _Nullable profileName);
+ 
+ // 一次性幂等迁移（哨兵键 internal.version_isolation_migrated）：
+ // 把"升级前已手工隔离过"的 profile（gameDir 指向 versions/*，或对应版本目录下
+--- a/Natives/utils.m
++++ b/Natives/utils.m
+@@ -20,6 +20,7 @@
+ // ★ [VER-ISOLATE-PCL] 版本隔离解析需要读全局偏好键 general.version_isolation，
+ // 故引入偏好访问层（LauncherPreferences.h 不反向包含 utils.h，无循环依赖风险）。
+ #import "LauncherPreferences.h"
++#import "PLProfiles.h"
+ 
+ CFTypeRef SecTaskCopyValueForEntitlement(void* task, NSString* entitlement, CFErrorRef  _Nullable *error);
+ void* SecTaskCreateFromSelf(CFAllocatorRef allocator);
+@@ -1924,6 +1924,17 @@
+     return [[base stringByAppendingPathComponent:clean] stringByStandardizingPath];
+ }
+ 
++NSString *amePCLContentGameDirForSavedProfile(NSString *profileName) {
++    NSString *key = profileName.length ? profileName : @"default";
++    NSDictionary *profile = PLProfiles.current.profiles[key];
++    if ([profile isKindOfClass:NSDictionary.class]) {
++        return amePCLVersionGameDirAbsolute(profile, nil);
++    }
++    // Preserve the implicit default, but never treat a stale named profile as shared.
++    const char *path = [key isEqualToString:@"default"] ? getenv("POJAV_GAME_DIR") : NULL;
++    return path && path[0] ? [NSString stringWithUTF8String:path] : nil;
++}
++
+ void amePCLMigrateVersionIsolationOnce(void) {
+     if ([getPrefObject(kAmePCLVersionIsolationMigrated) boolValue]) return;  // 幂等：只跑一次
+ 
+--- a/Natives/DataPackService.m
++++ b/Natives/DataPackService.m
+@@ -131,87 +131,24 @@
+ 
+ // 解析 profile 的 gameDir，返回 gameDir 或 nil
+ - (nullable NSString *)gameDirForProfile:(NSString *)profileName {
+-    NSString *profile = profileName.length ? profileName : @"default";
+-    @try {
+-        NSDictionary *profiles = PLProfiles.current.profiles;
+-        NSDictionary *prof = profiles[profile];
+-        if ([prof isKindOfClass:[NSDictionary class]]) {
+-            // ★ [VER-ISOLATE-PCL] 版本隔离统一解析（绝对路径）
+-            NSString *gameDir = amePCLVersionGameDirAbsolute(prof, nil);
+-            if ([gameDir isKindOfClass:[NSString class]] && gameDir.length > 0) {
+-                return gameDir;
+-            }
+-        }
+-    } @catch (NSException *ex) { }
+-
+-    const char *gameDirC = getenv("POJAV_GAME_DIR");
+-    if (gameDirC) {
+-        return [NSString stringWithUTF8String:gameDirC];
+-    }
+-    return nil;
++    return amePCLContentGameDirForSavedProfile(profileName);
+ }
+ 
+ #pragma mark - DataPacks folder detection & scan
+ 
+ // 查找指定 profile 的 datapacks 目录（已存在时返回路径，否则返回 nil）
+ - (nullable NSString *)existingDataPacksFolderForProfile:(NSString *)profileName {
+-    NSString *profile = profileName.length ? profileName : @"default";
+-    NSFileManager *fm = [NSFileManager defaultManager];
+-
+-    @try {
+-        NSDictionary *profiles = PLProfiles.current.profiles;
+-        NSDictionary *prof = profiles[profile];
+-        if ([prof isKindOfClass:[NSDictionary class]]) {
+-            // ★ [VER-ISOLATE-PCL] 版本隔离统一解析（绝对路径）
+-            NSString *gameDir = amePCLVersionGameDirAbsolute(prof, nil);
+-            if ([gameDir isKindOfClass:[NSString class]] && gameDir.length > 0) {
+-                NSString *dataPacksPath = [gameDir stringByAppendingPathComponent:@"datapacks"];
+-                BOOL isDir = NO;
+-                if ([fm fileExistsAtPath:dataPacksPath isDirectory:&isDir] && isDir) {
+-                    return dataPacksPath;
+-                }
+-            }
+-        }
+-    } @catch (NSException *ex) { }
+-
+-    // 回退：读取 POJAV_GAME_DIR 环境变量
+-    const char *gameDirC = getenv("POJAV_GAME_DIR");
+-    if (gameDirC) {
+-        NSString *gameDir = [NSString stringWithUTF8String:gameDirC];
+-        NSString *dataPacksPath = [gameDir stringByAppendingPathComponent:@"datapacks"];
+-        BOOL isDir = NO;
+-        if ([fm fileExistsAtPath:dataPacksPath isDirectory:&isDir] && isDir) {
+-            return dataPacksPath;
+-        }
+-    }
+-    return nil;
++    NSString *base = amePCLContentGameDirForSavedProfile(profileName);
++    NSString *path = [base stringByAppendingPathComponent:@"datapacks"];
++    BOOL isDir = NO;
++    return path && [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir ? path : nil;
+ }
+ 
+ /// 获取当前 profile 的 datapacks 目录，不存在时自动创建
+ - (nullable NSString *)ensureDataPacksFolderForProfile:(NSString *)profileName error:(NSError **)error {
+-    NSString *profile = profileName.length ? profileName : @"default";
+     NSFileManager *fm = [NSFileManager defaultManager];
+-    NSString *dataPacksPath = nil;
+-
+-    @try {
+-        NSDictionary *profiles = PLProfiles.current.profiles;
+-        NSDictionary *prof = profiles[profile];
+-        if ([prof isKindOfClass:[NSDictionary class]]) {
+-            // ★ [VER-ISOLATE-PCL] 版本隔离统一解析（绝对路径）
+-            NSString *gameDir = amePCLVersionGameDirAbsolute(prof, nil);
+-            if ([gameDir isKindOfClass:[NSString class]] && gameDir.length > 0) {
+-                dataPacksPath = [gameDir stringByAppendingPathComponent:@"datapacks"];
+-            }
+-        }
+-    } @catch (NSException *ex) { }
+-
+-    if (!dataPacksPath) {
+-        const char *gameDirC = getenv("POJAV_GAME_DIR");
+-        if (gameDirC) {
+-            NSString *gameDir = [NSString stringWithUTF8String:gameDirC];
+-            dataPacksPath = [gameDir stringByAppendingPathComponent:@"datapacks"];
+-        }
+-    }
++    NSString *base = amePCLContentGameDirForSavedProfile(profileName);
++    NSString *dataPacksPath = [base stringByAppendingPathComponent:@"datapacks"];
+ 
+     if (!dataPacksPath) {
+         if (error) {
+--- a/Natives/ResourcePackService.m
++++ b/Natives/ResourcePackService.m
+@@ -132,43 +132,17 @@
+ 
+ // 查找指定 profile 的 resourcepacks 目录（已存在时返回路径，否则返回 nil）
+ - (nullable NSString *)existingResourcePacksFolderForProfile:(NSString *)profileName {
+-    NSString *profile = profileName.length ? profileName : @"default";
+-    NSFileManager *fm = [NSFileManager defaultManager];
+-
+-    // ★ [VI-SWITCH-UI] 统一走「版本隔离」resolver（关 = 共享根 POJAV_GAME_DIR；开 = versions/<版本 id>）。
+-    //   原先自拼 prof[@"gameDir"]：隔离不改写 gameDir（恒为 "."），且相对路径会基于 cwd 解析
+-    //   ⇒ 开了隔离仍在读共享目录，用户看到「隔离了但资源包还是老的那批」。
+-    NSDictionary *prof = nil;
+-    @try {
+-        prof = PLProfiles.current.profiles[profile];
+-    } @catch (NSException *ex) { }
+-
+-    NSString *gameDir = amePCLVersionGameDirAbsolute(prof, nil);
+-    if (gameDir.length > 0) {
+-        NSString *resourcePacksPath = [gameDir stringByAppendingPathComponent:@"resourcepacks"];
+-        BOOL isDir = NO;
+-        if ([fm fileExistsAtPath:resourcePacksPath isDirectory:&isDir] && isDir) {
+-            return resourcePacksPath;
+-        }
+-    }
+-    return nil;
++    NSString *base = amePCLContentGameDirForSavedProfile(profileName);
++    NSString *path = [base stringByAppendingPathComponent:@"resourcepacks"];
++    BOOL isDir = NO;
++    return path && [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir ? path : nil;
+ }
+ 
+ /// 获取当前 profile 的 resourcepacks 目录，不存在时自动创建
+ - (nullable NSString *)ensureResourcePacksFolderForProfile:(NSString *)profileName error:(NSError **)error {
+-    NSString *profile = profileName.length ? profileName : @"default";
+     NSFileManager *fm = [NSFileManager defaultManager];
+-    NSString *resourcePacksPath = nil;
+-
+-    // ★ [VI-SWITCH-UI] 统一 resolver（关 = 共享根；开 = versions/<版本 id>），不再自拼 gameDir。
+-    NSDictionary *prof = nil;
+-    @try {
+-        prof = PLProfiles.current.profiles[profile];
+-    } @catch (NSException *ex) { }
+-    NSString *gameDirResolved = amePCLVersionGameDirAbsolute(prof, nil);
+-    if (gameDirResolved.length > 0) {
+-        resourcePacksPath = [gameDirResolved stringByAppendingPathComponent:@"resourcepacks"];
+-    }
++    NSString *base = amePCLContentGameDirForSavedProfile(profileName);
++    NSString *resourcePacksPath = [base stringByAppendingPathComponent:@"resourcepacks"];
+ 
+     if (!resourcePacksPath) {
+         if (error) {
+--- a/Natives/WorldService.m
++++ b/Natives/WorldService.m
+@@ -70,60 +70,24 @@
+ 
+ // 解析 profile 的 gameDir，返回「版本隔离」解析后的绝对路径
+ - (nullable NSString *)gameDirForProfile:(NSString *)profileName {
+-    NSString *profile = profileName.length ? profileName : @"default";
+-    // ★ [VI-SWITCH-UI] 统一 resolver（关 = 共享根；开 = versions/<版本 id>），不再自拼 gameDir。
+-    NSDictionary *prof = nil;
+-    @try {
+-        prof = PLProfiles.current.profiles[profile];
+-    } @catch (NSException *ex) { }
+-    return amePCLVersionGameDirAbsolute(prof, nil);
++    return amePCLContentGameDirForSavedProfile(profileName);
+ }
+ 
+ #pragma mark - Saves folder detection & scan
+ 
+ // 查找指定 profile 的 saves 目录（已存在时返回路径，否则返回 nil）
+ - (nullable NSString *)existingWorldsFolderForProfile:(NSString *)profileName {
+-    NSString *profile = profileName.length ? profileName : @"default";
+-    NSFileManager *fm = [NSFileManager defaultManager];
+-
+-    @try {
+-        NSDictionary *prof = PLProfiles.current.profiles[profile];
+-        // ★ [VI-SWITCH-UI] 统一 resolver（关 = 共享根；开 = versions/<版本 id>），不再自拼 gameDir。
+-        NSString *gameDir = amePCLVersionGameDirAbsolute(prof, nil);
+-        if (gameDir.length > 0) {
+-            NSString *savesPath = [gameDir stringByAppendingPathComponent:@"saves"];
+-            BOOL isDir = NO;
+-            if ([fm fileExistsAtPath:savesPath isDirectory:&isDir] && isDir) {
+-                return savesPath;
+-            }
+-        }
+-    } @catch (NSException *ex) { }
+-    return nil;
++    NSString *base = amePCLContentGameDirForSavedProfile(profileName);
++    NSString *path = [base stringByAppendingPathComponent:@"saves"];
++    BOOL isDir = NO;
++    return path && [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir ? path : nil;
+ }
+ 
+ /// 获取当前 profile 的 saves 目录，不存在时自动创建
+ - (nullable NSString *)ensureWorldsFolderForProfile:(NSString *)profileName error:(NSError **)error {
+-    NSString *profile = profileName.length ? profileName : @"default";
+     NSFileManager *fm = [NSFileManager defaultManager];
+-    NSString *savesPath = nil;
+-
+-    // ★ [VI-SWITCH-UI] 统一 resolver（关 = 共享根；开 = versions/<版本 id>），不再自拼 gameDir。
+-    NSDictionary *prof = nil;
+-    @try {
+-        prof = PLProfiles.current.profiles[profile];
+-    } @catch (NSException *ex) { }
+-    NSString *gameDirResolved = amePCLVersionGameDirAbsolute(prof, nil);
+-    if (gameDirResolved.length > 0) {
+-        savesPath = [gameDirResolved stringByAppendingPathComponent:@"saves"];
+-    }
+-
+-    if (!savesPath) {
+-        const char *gameDirC = getenv("POJAV_GAME_DIR");
+-        if (gameDirC) {
+-            NSString *gameDir = [NSString stringWithUTF8String:gameDirC];
+-            savesPath = [gameDir stringByAppendingPathComponent:@"saves"];
+-        }
+-    }
++    NSString *base = amePCLContentGameDirForSavedProfile(profileName);
++    NSString *savesPath = [base stringByAppendingPathComponent:@"saves"];
+ 
+     if (!savesPath) {
+         if (error) {
