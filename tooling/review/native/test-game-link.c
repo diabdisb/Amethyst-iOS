@@ -1,4 +1,7 @@
 #define _XOPEN_SOURCE 700
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1 /* Darwin exposes mkdtemp outside strict X/Open. */
+#endif
 #include "AirGameDirLink.h"
 #include <assert.h>
 #include <fcntl.h>

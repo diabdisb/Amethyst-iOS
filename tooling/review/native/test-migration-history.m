@@ -1,4 +1,6 @@
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
+#include <stdio.h>
 #import "VersionDataMigration.h"
 #import "DownloadHistoryStore.h"
 #include <assert.h>
