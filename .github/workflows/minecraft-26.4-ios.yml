@@ -1,13 +1,16 @@
-name: Air source-review iOS validation
+name: Air v10 nightly iOS validation
 
 on:
+  push:
+    branches: [air-v10-nightly]
+    paths: ['.github/workflows/minecraft-26.4-ios.yml', 'tooling/review/**', 'tooling/v9/**']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: air-source-review-ios
+  group: air-v10-nightly-ios
   cancel-in-progress: true
 
 jobs:
@@ -304,7 +307,7 @@ jobs:
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-source-review.ipa")
+          artifact = Path("output/Air-v10-nightly.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
               validate_layout = runpy.run_path("tooling/review/check-ipa-layout.py")["validate_ipa_layout"]
@@ -388,12 +391,12 @@ jobs:
               "verified": "built and inspected; no iPhone gameplay test"
           }, indent=2) + "\n")
           PY
-          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-source-review.ipa
+          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v10-nightly.ipa
 
       - name: Upload IPA and provenance
         uses: actions/upload-artifact@v4
         with:
-          name: air-source-review-ios-${{ matrix.label }}
+          name: air-v10-nightly-ios-${{ matrix.label }}
           path: output/
           if-no-files-found: error
           compression-level: 0
