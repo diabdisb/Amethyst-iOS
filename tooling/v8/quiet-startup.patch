@@ -1,0 +1,278 @@
+diff --git a/Natives/SceneDelegate.m b/Natives/SceneDelegate.m
+--- a/Natives/SceneDelegate.m
++++ b/Natives/SceneDelegate.m
+@@ -11,7 +11,6 @@
+ // ★ [MP-RESTORE] Terracotta 联机恢复
+ #import "TerracottaManager.h"
+ #import "TerracottaBridge.h"
+-#import "VersionIsolationWizardViewController.h"   // ★ [VI-POLISH] 版本隔离首启向导（只写设置）
+ 
+ extern UIWindow *mainWindow;
+ 
+@@ -91,8 +90,6 @@
+     // 中已 loadSavedBackground/loadUISettings，单例首次访问即完成初始化，无需延迟。
+     [[BackgroundManager sharedManager] applyBackgroundToWindow:self.window];
+ 
+-    [self showTranslationNoticeIfNeeded];
+-
+     // 启动时自动检查启动器更新（参照 ZL2 LauncherUpgradeViewModel.checkOnAppStart）。
+     // 仅当确实存在新版本时才弹窗；请求失败、已是最新、处于限频窗口内一律静默。
+     // 延后一拍执行，等 rootViewController 完成首轮布局后再 present。
+@@ -100,12 +97,7 @@
+         [UpdateChecker performStartupCheckFromPresenter:self.window.rootViewController];
+     });
+ 
+-    // ★ [VI-FLOW] B：版本隔离向导 —— 每次进启动器都会再弹，直到用户主动选「以后不再提示」
+-    //   （哨兵 internal.version_isolation_wizard_off 只在用户点该按钮时写；弹出时【不】写哨兵）。
+-    //   延后一拍 + 可跳过 ⇒ 绝不阻碍启动；用户随时可从实例设置页的「版本隔离向导」入口重新打开。
+-    dispatch_async(dispatch_get_main_queue(), ^{
+-        [self amePresentVersionIsolationWizardIfNeeded];
+-    });
++    // The version-isolation wizard is available from instance settings, not at launch.
+ 
+     // ★ [MP-RESTORE] 联机恢复 —— lazy init：启动路径上**不**创建 TerracottaManager /
+     //   不触发 terracotta_ios_start / 不起 ZeroTier 节点（避免把当年"启动崩溃"风险带回）。
+@@ -212,74 +204,6 @@
+     [self ameInstallLauncherRootUIWithSettingsLanguagePage:YES];
+ }
+ 
+-- (void)showTranslationNoticeIfNeeded {
+-    // 仅当系统语言为英文时提示：部分内容为机翻，可能不够准确，欢迎提交翻译 PR。
+-    // 用户选择"不再提醒"后通过偏好持久化，下次不再弹出。
+-    // ★ [I18N] 用"实际生效语言"判断（与界面渲染同一事实源），不再直接读 preferredLanguages。
+-    if (![AmeLauncherEffectiveLanguageCode() hasPrefix:@"en"]) {
+-        return;
+-    }
+-    if (getPrefBool(@"general.translation_notice_dismissed")) {
+-        return;
+-    }
+-
+-    UIViewController *presenter = self.window.rootViewController;
+-    if (presenter == nil) {
+-        return;
+-    }
+-
+-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"i18n_str_2000", nil)
+-                                                                   message:localize(@"i18n_str_2001", nil)
+-                                                            preferredStyle:UIAlertControllerStyleAlert];
+-
+-    UIAlertAction *gotItAction = [UIAlertAction actionWithTitle:localize(@"i18n_str_2002", nil)
+-                                                          style:UIAlertActionStyleDefault
+-                                                        handler:nil];
+-    [alert addAction:gotItAction];
+-
+-    UIAlertAction *dontAskAction = [UIAlertAction actionWithTitle:localize(@"i18n_str_2003", nil)
+-                                                            style:UIAlertActionStyleCancel
+-                                                          handler:^(UIAlertAction *action) {
+-        setPrefBool(@"general.translation_notice_dismissed", YES);
+-    }];
+-    [alert addAction:dontAskAction];
+-
+-    [presenter presentViewController:alert animated:YES completion:nil];
+-}
+-
+-#pragma mark - ★ [VI-FLOW] B. 版本隔离向导（每次进启动器再弹，直到用户选「以后不再提示」）
+-
+-// ★ [VI-FLOW]（用户修正 1 + 补充）：需求是「弹到用户主动说『以后都不弹』为止」，因此：
+-//   ① 入口只【读】哨兵（ameVIWizardShouldPresent）：未落 ⇒ YES（该弹，本次进入都会出现）；
+-//      已落 ⇒ NO（用户已选「以后不再提示」）。
+-//   ② 弹出【不写】哨兵 —— 哨兵只由向导页里的「以后不再提示」按钮写（写点唯一）。
+-//      ⇒ 用户「跳过」/ 本次关闭 ≠ 以后不弹，下次进启动器仍会再出现。
+-//   ③ 手动重开：实例设置页「版本隔离向导」入口直接走 amePresentVersionIsolationWizard，
+-//      不经过本哨兵 ⇒ 哨兵落了也能随时再看。
+-// 可跳过：向导页自带「跳过」按钮，什么都不写。
+-// 不阻碍启动：以下在 dispatch_async(主队列) 里跑，启动路径不等它。
+-// 呈现兜底：若已有模态（更新提示 / 翻译提示）就挂到最顶层模态上，避免 present 失败。
+-- (void)amePresentVersionIsolationWizardIfNeeded {
+-    if (!ameVIWizardShouldPresent()) return;   // ★ [VI-FLOW] 用户已选「以后不再提示」⇒ 不自动弹
+-    [self amePresentVersionIsolationWizard];
+-}
+-
+-// 实际弹出向导（自动入口与手动入口共用；本身不读/写哨兵）。
+-- (void)amePresentVersionIsolationWizard {
+-    UIViewController *presenter = self.window.rootViewController;
+-    while (presenter.presentedViewController) presenter = presenter.presentedViewController;
+-    if (!presenter) {
+-        NSLog(@"★ [VI-FLOW] 向导：无可用 presenter，本次跳过");
+-        return;
+-    }
+-
+-    VersionIsolationWizardViewController *vc = [[VersionIsolationWizardViewController alloc] init];
+-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+-    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+-    [presenter presentViewController:nav animated:YES completion:nil];
+-    NSLog(@"★ [VI-FLOW] 向导已弹出（只写设置、不搬文件；可跳过；可选「以后不再提示」）");
+-}
+-
+ - (void)applyUITheme:(NSNotification *)notification {
+     // 实时切换外观模式。仅修改 window.overrideUserInterfaceStyle，
+     // 不触碰 PLPreferences 重置逻辑、不读写账号数据，确保切换主题不会导致账号退出。
+diff --git a/Natives/VersionIsolationWizardViewController.h b/Natives/VersionIsolationWizardViewController.h
+--- a/Natives/VersionIsolationWizardViewController.h
++++ b/Natives/VersionIsolationWizardViewController.h
+@@ -1,19 +1,6 @@
+ #pragma once
+ 
+-// ★ [VI-FLOW] B：版本隔离向导（每次进启动器都会再弹，直到用户主动选「以后不再提示」）。
+-//
+-// 采纳《_LAUNCHER_ISOLATION_SURVEY.md》§③ 建议 B（学 GDLauncher Carbon / Modrinth App 的
+-// onboarding，不学 HMCL-PE 的「改后请自行搬」）：
+-//   顶部【新功能提示】(现在可以给每个实例开版本隔离) + 列出现有实例 + 每个的目录形状嗅探结果
+-//   + 建议的隔离三态 ⇒ 一键批量【写设置】；底部另有「以后不再提示」动作行。
+-//
+-// 硬约束：
+-//   * ★ 只写设置（profile 的 versionIsolation 一个键），绝不移动 / 复制 / 删除任何文件；
+-//     文案明确「数据仍在原处，可随时改回」。
+-//   * 可跳过（左上角「跳过」= 关闭，什么都不写）——跳过 ≠ 以后不弹，下次仍会再出现。
+-//   * 「以后不再提示」才落哨兵 internal.version_isolation_wizard_off（幂等、只在用户选择时写一次），
+-//     之后不再【自动】弹；实例设置页的「版本隔离向导」手动入口不受哨兵约束，随时可再看。
+-//   * 不阻碍启动：本页是异步 present 的可关闭模态，启动路径不等待它。
++// Manual instance settings tool. No file migration or startup presentation.
+ 
+ #import <UIKit/UIKit.h>
+ 
+diff --git a/Natives/VersionIsolationWizardViewController.m b/Natives/VersionIsolationWizardViewController.m
+--- a/Natives/VersionIsolationWizardViewController.m
++++ b/Natives/VersionIsolationWizardViewController.m
+@@ -1,15 +1,4 @@
+-// ★ [VI-FLOW] B：版本隔离向导实现。
+-//
+-// 形式：分组列表 —— 顶部一行【新功能提示】(现在可以开版本隔离了 + 按实例情况的建议) +
+-//   一组「实例 → 嗅探结果 → 建议隔离态」+ 底部「以后不再提示」动作行。
+-//   「一键应用」= 对勾选项批量写 profile.versionIsolation（自动 ⇒ 移除键 / 隔离 ⇒ "1" /
+-//   共享 ⇒ "0"）。★ 全程只写设置，一个文件都不搬。
+-//
+-// ★ [VI-FLOW]（用户修正 1 + 补充）三个动作语义：
+-//   * 「跳过」(导航左)        —— 本次关闭，什么都不写；下次进启动器【仍会再弹】；
+-//   * 「一键应用」(导航右)     —— 批量写设置（可跳过哨兵）；
+-//   * 「以后不再提示」(底部行) —— 幂等落哨兵 internal.version_isolation_wizard_off，从此不再【自动】弹；
+-//                               手动入口（实例设置页「版本隔离向导」）不受影响，随时可再看。
++// Manual version-isolation setup: dismiss without writing, or apply selected settings.
+ //
+ // 建议规则（刻意保守，保证「不改默认行为」）：
+ //   * profile 已有显式三态值 ⇒ 建议 = 该显式值，默认【不勾选】（不改用户已有选择）；
+@@ -43,7 +32,6 @@
+     self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+     [self.view addSubview:self.tableView];
+ 
+-    // ★ 可跳过：左上角关闭（什么都不写）⇒ 下次进启动器【仍会再弹】。
+     self.navigationItem.leftBarButtonItem =
+         [[UIBarButtonItem alloc] initWithTitle:localize(@"preference.vi.wizard.skip", nil)
+                                          style:UIBarButtonItemStylePlain
+@@ -128,26 +116,21 @@
+ 
+ #pragma mark - UITableView
+ 
+-// 0 = 新功能提示  1 = 实例与建议  2 = 「以后不再提示」动作行（★ [VI-FLOW]）
+-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 3; }
++- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 2; }
+ 
+ - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
+     return s == 1 ? localize(@"preference.vi.wizard.section", nil) : nil;
+ }
+ 
+-// ★ C：共享边界文案写进页脚；★ 「只写设置不搬文件」也写在这里；
+-// ★ [VI-FLOW]：动作行（第 3 段）另有说明页脚（讲清「跳过 ≠ 以后不弹」与手动重开入口）。
+ - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+     if (s == 0) return [NSString stringWithFormat:@"%@\n%@",
+                         localize(@"preference.vi.shared.boundary", nil),
+                         localize(@"preference.vi.recover.hint", nil)];
+-    if (s == 1) return localize(@"preference.vi.wizard.footer", nil);
+-    return localize(@"preference.vi.wizard.dontshow.footer", nil);   // ★ [VI-FLOW]
++    return localize(@"preference.vi.wizard.footer", nil);
+ }
+ 
+ - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
+     if (s == 0) return 1;
+-    if (s == 2) return 1;   // ★ [VI-FLOW] 「以后不再提示」
+     return (NSInteger)self.entries.count;
+ }
+ 
+@@ -170,20 +153,6 @@
+         return cell;
+     }
+ 
+-    if (ip.section == 2) {
+-        // ★ [VI-FLOW]（用户修正 1）：「以后不再提示」—— 点了才落哨兵，从此不再【自动】弹；
+-        //   手动入口（实例设置页「版本隔离向导」）不受影响，随时可再看。不写任何实例设置、不搬文件。
+-        cell.textLabel.text = localize(@"preference.vi.wizard.dontshow", nil);
+-        cell.textLabel.textColor = [UIColor systemBlueColor];
+-        cell.textLabel.numberOfLines = 0;
+-        cell.detailTextLabel.text = nil;
+-        cell.imageView.image = [UIImage systemImageNamed:@"bell.slash"];
+-        cell.accessoryType = UITableViewCellAccessoryNone;
+-        cell.accessoryView = nil;
+-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+-        return cell;
+-    }
+-
+     NSDictionary *e = self.entries[ip.row];
+     cell.textLabel.textColor = [UIColor labelColor];
+     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+@@ -204,7 +173,6 @@
+ 
+ - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+     [tv deselectRowAtIndexPath:ip animated:YES];
+-    if (ip.section == 2) { [self actionDontShowAgain]; return; }   // ★ [VI-FLOW]
+     if (ip.section != 1) return;
+     NSString *name = self.entries[ip.row][@"name"];
+     if ([self.checkedNames containsObject:name]) [self.checkedNames removeObject:name];
+@@ -215,16 +183,6 @@
+ #pragma mark - 动作
+ 
+ - (void)actionSkip {
+-    // 跳过：什么都不写 ⇒ 下次进启动器【仍会再弹】（跳过 ≠ 以后不弹）。
+-    NSLog(@"★ [VI-FLOW] 向导：用户跳过本次（未写任何设置、未搬任何文件；下次仍会再弹）");
+-    [self dismissViewControllerAnimated:YES completion:nil];
+-}
+-
+-/// ★ [VI-FLOW]（用户修正 1）：「以后不再提示」—— 幂等落哨兵（整个向导页唯一的哨兵【写】点），
+-/// 从此不再【自动】弹；手动入口（实例设置页）不受影响，随时可再看。不写任何设置、不搬文件。
+-- (void)actionDontShowAgain {
+-    ameVIWizardMarkDontShowAgain();
+-    NSLog(@"★ [VI-FLOW] 向导：用户选择「以后不再提示」⇒ 以后不再自动弹出");
+     [self dismissViewControllerAnimated:YES completion:nil];
+ }
+ 
+diff --git a/Natives/utils.h b/Natives/utils.h
+--- a/Natives/utils.h
++++ b/Natives/utils.h
+@@ -614,11 +614,3 @@
+ 
+ // A. 向导用「建议隔离态」：嗅探到内容 ⇒ 建议显式隔离；否则建议保持自动（默认）。只读，不落键。
+ BOOL ameVISniffShouldSuggestIsolation(NSString *versionId);
+-
+-// ★ [VI-FLOW] B（用户修正 1 + 补充）：向导「弹到用户主动说『以后都不弹』为止」。
+-//    * 哨兵 internal.version_isolation_wizard_off：幂等，【只】在用户于点「以后不再提示」时写一次；
+-//      弹出时绝不写。未落哨兵 ⇒ 每次进启动器都会再次出现（可跳过、不阻碍启动）。
+-//    * 已落哨兵 ⇒ 不再【自动】弹；但实例设置页的「版本隔离向导」手动入口直接 present（不受哨兵约束）。
+-//    静态证明：哨兵读点唯一（ShouldPresent，只读不写）、写点唯一（MarkDontShowAgain，仅向导按钮调用）。
+-BOOL ameVIWizardShouldPresent(void);
+-void ameVIWizardMarkDontShowAgain(void);
+diff --git a/Natives/utils.m b/Natives/utils.m
+--- a/Natives/utils.m
++++ b/Natives/utils.m
+@@ -2065,23 +2065,3 @@
+     if (versionId.length == 0) return NO;
+     return [ameVISniffVersionFolder(versionId)[@"hasAny"] boolValue];
+ }
+-
+-#pragma mark - ★ [VI-FLOW] B. 向导「弹到用户主动说『以后都不弹』为止」哨兵
+-
+-// ★ [VI-FLOW]（用户修正 1 + 补充）语义：
+-//   * 哨兵【只】在用户于向导里点「以后不再提示」时写一次（幂等）—— 弹出时【绝不】写；
+-//   * 未落哨兵 ⇒ ameVIWizardShouldPresent 返回 YES ⇒ 每次进启动器都会【再次出现】（不阻碍启动、可跳过）；
+-//   * 已落哨兵 ⇒ 不再【自动】弹；实例设置页的「版本隔离向导」手动入口直接 present，不受本哨兵约束
+-//     （否则用户想再看就没路了）。
+-//   静态证明：哨兵【读】点唯一（ameVIWizardShouldPresent，只读不写）；
+-//             哨兵【写】点唯一（ameVIWizardMarkDontShowAgain，仅由向导「以后不再提示」按钮调用）。
+-static NSString *const kAmeVIWizardOffKey = @"internal.version_isolation_wizard_off";
+-
+-BOOL ameVIWizardShouldPresent(void) {
+-    return ![getPrefObject(kAmeVIWizardOffKey) boolValue];   // 只读：未落哨兵 ⇒ 该弹
+-}
+-
+-void ameVIWizardMarkDontShowAgain(void) {
+-    setPrefObject(kAmeVIWizardOffKey, @YES);   // 幂等：重复调用结果一致；只在用户选择时写一次
+-    NSLog(@"★ [VI-FLOW] 向导：用户选「以后不再提示」⇒ 哨兵已落（%@），之后不再自动弹", kAmeVIWizardOffKey);
+-}
