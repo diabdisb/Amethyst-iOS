@@ -1,0 +1,613 @@
+diff --git a/Natives/AirFabricDiagnosis.h b/Natives/AirFabricDiagnosis.h
+new file mode 100644
+index 00000000..446fab84
+--- /dev/null
++++ b/Natives/AirFabricDiagnosis.h
+@@ -0,0 +1,71 @@
++#pragma once
++#include <stddef.h>
++#include <string.h>
++
++// Fabric's client entry point moved between packages in older releases.
++// Test the actual launched class, not a filename containing "fabric".
++static inline int AirKnotClientMatches(const char *loader, const char *entry) {
++    if (!loader || !entry) return 0;
++    if (!strcmp(loader, "Fabric"))
++        return !strcmp(entry, "net.fabricmc.loader.impl.launch.knot.KnotClient")
++            || !strcmp(entry, "net.fabricmc.loader.launch.knot.KnotClient");
++    return !strcmp(loader, "Quilt") && !strcmp(entry, "org.quiltmc.loader.impl.launch.knot.KnotClient");
++}
++
++// Only surface the loader's own incompatibility report. Never infer a mod to
++// remove from a missing class or treat an ordinary compatibility warning as fatal.
++static inline int AirLineHas(const char *p, size_t n, const char *s) {
++    size_t k = strlen(s);
++    for (size_t i = 0; i + k <= n; ++i)
++        if (!memcmp(p+i, s, k)) return 1;
++    return 0;
++}
++static inline size_t AirFabricResolution(const char *log, size_t len, char *out, size_t cap) {
++    if (!out || !cap) return 0;
++    out[0] = 0;
++    if (!log) return 0;
++    size_t written = 0, facts = 0;
++    int seen = 0, namedFacts = 0;
++    const char *reason = NULL; size_t reasonLen = 0;
++    for (size_t start = 0; start < len;) {
++        const char *p = log+start, *nl = memchr(p, '\n', len-start);
++        size_t n = nl ? (size_t)(nl-p) : len-start;
++        start += n + (nl != NULL);
++        while (n && (*p == ' ' || *p == '\t')) {++p; --n;}
++        while (n && (p[n-1] == '\r' || p[n-1] == ' ' || p[n-1] == '\t')) --n;
++        if (AirLineHas(p,n,"Launching Minecraft ")) {
++            seen = namedFacts = 0; reason = NULL; reasonLen = written = facts = 0; out[0] = 0; continue;
++        }
++        if (AirLineHas(p,n,"Some of your mods are incompatible with the game or each other!")
++            || AirLineHas(p,n,"Mod resolution failed") || AirLineHas(p,n,"Incompatible mods found!")) {
++            seen = 1; continue;
++        }
++        if (!seen) continue;
++        if (AirLineHas(p,n,"Immediate reason:")) {reason=p; reasonLen=n;}
++        if (n < 3 || p[0] != '-' || p[1] != ' ') continue;
++        // Nearby unrelated stack traces or arbitrary log lines are not dependency facts.
++        // The resolver's suggested replacements can be ambiguous. Prefer the actual
++        // requires/breaks facts, including the versions currently installed.
++        int named = n >= 7 && !memcmp(p, "- Mod '", 7);
++        if (!named && (namedFacts || (!AirLineHas(p,n,"Install ") && !AirLineHas(p,n,"Replace ")
++                && !AirLineHas(p,n,"Remove ")))) continue;
++        if (named && !namedFacts) { written = facts = 0; out[0] = 0; namedFacts = 1; }
++        if (facts >= 4) continue;
++        size_t take = n > 320 ? 320 : n;
++        if (take + written + 2 > cap) continue;
++        while (take < n && take && ((unsigned char)p[take] & 0xC0) == 0x80) --take;
++        if (written) out[written++]='\n';
++        memcpy(out+written,p,take); written+=take; out[written]=0; ++facts;
++    }
++    if (!seen) return 0;
++    if (!written) {
++        const char *msg = reason ? reason : "Fabric reported incompatible mods. See the full log for its resolution details.";
++        size_t total = reason ? reasonLen : strlen(msg), take = total > 320 ? 320 : total;
++        if (take >= cap) take = cap-1;
++        while (take < total && take && ((unsigned char)msg[take] & 0xC0) == 0x80) --take;
++        memcpy(out,msg,take); out[take]=0; written=take;
++    }
++    for (size_t i=0; i<written; ++i)
++        if ((unsigned char)out[i] < 32 && out[i] != '\n') out[i]=' ';
++    return written;
++}
+diff --git a/Natives/AirPackRequirements.h b/Natives/AirPackRequirements.h
+index 043dbb84..15619e34 100644
+--- a/Natives/AirPackRequirements.h
++++ b/Natives/AirPackRequirements.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "AirFabricDiagnosis.h"
+ #include <limits.h>
+ #import <Foundation/Foundation.h>
+ #import <CoreFoundation/CoreFoundation.h>
+@@ -80,7 +81,7 @@ static inline BOOL AirPackMetaProfileMatches(id profile, NSString *loader, NSStr
+         ![profile[@"mainClass"] isKindOfClass:NSString.class] || ![profile[@"mainClass"] length] ||
+         ![profile[@"libraries"] isKindOfClass:NSArray.class]) return NO;
+     NSString *prefix = [loader isEqual:@"Fabric"] ? @"net.fabricmc:fabric-loader:" : [loader isEqual:@"Quilt"] ? @"org.quiltmc:quilt-loader:" : nil;
+-    if (!prefix) return NO;
++    if (!prefix || !AirKnotClientMatches(loader.UTF8String, [profile[@"mainClass"] UTF8String])) return NO;
+     NSString *exact = [prefix stringByAppendingString:version];
+     NSUInteger count = 0;
+     for (id lib in profile[@"libraries"]) {
+diff --git a/Natives/JavaLauncher.m b/Natives/JavaLauncher.m
+index 110e155f..d7721bb0 100644
+--- a/Natives/JavaLauncher.m
++++ b/Natives/JavaLauncher.m
+@@ -33,6 +33,7 @@
+ 
+ #import "ios_uikit_bridge.h"
+ #import "JavaLauncher.h"
++#import "AirFabricDiagnosis.h"
+ #import "LauncherPreferences.h"
+ #import "PLLogOutputView.h"
+ #import "PLProfiles.h"
+@@ -2261,6 +2262,12 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
+ 
+     // Setup Caciocavallo
+     PUSH_MARGV_LITERAL("-Djava.awt.headless=false");
++    // Prevent only Fabric's desktop crash popup, not AWT generally or Fabric's resolver.
++    if ([launchTarget isKindOfClass:NSDictionary.class] &&
++        [launchTarget[@"mainClass"] isKindOfClass:NSString.class] &&
++        AirKnotClientMatches("Fabric", [launchTarget[@"mainClass"] UTF8String])) {
++        PUSH_MARGV_LITERAL("-Dfabric.noGui=true");
++    }
+     PUSH_MARGV_LITERAL("-Dcacio.font.fontmanager=sun.awt.X11FontManager");
+     PUSH_MARGV_LITERAL("-Dcacio.font.fontscaler=sun.font.FreetypeFontScaler");
+     PUSH_MARGV_FORMAT(@"-Dcacio.managed.screensize=%dx%d", width, height);
+diff --git a/Natives/LauncherNavigationController.m b/Natives/LauncherNavigationController.m
+index db8ee38c..4ae20d78 100644
+--- a/Natives/LauncherNavigationController.m
++++ b/Natives/LauncherNavigationController.m
+@@ -10,6 +10,7 @@
+ #import "JavaGUIViewController.h"
+ #import "JavaLauncher.h"
+ #import "PLCrashView.h"
++#import "ModpackImportService.h"
+ #import "LauncherMenuViewController.h"
+ #import "LauncherNavigationController.h"
+ #import "LauncherPreferences.h"
+@@ -504,6 +505,10 @@ static void *ProgressObserverContext = &ProgressObserverContext;
+ }
+ 
+ - (void)launchMinecraft:(UIButton *)sender {
++    [self airLaunchMinecraft:sender confirmingVanilla:nil];
++}
++
++- (void)airLaunchMinecraft:(UIButton *)sender confirmingVanilla:(NSArray *)selection {
+     if (!self.versionTextField.hasText) {
+         [self.versionTextField becomeFirstResponder];
+         return;
+@@ -517,6 +522,12 @@ static void *ProgressObserverContext = &ProgressObserverContext;
+         return;
+     }
+ 
++    NSString *packProblem = [ModpackImportService airLoaderProblemForProfile:PLProfiles.current.profiles[self.versionTextField.text]];
++    if (packProblem) { showDialog(localize(@"Error", nil), packProblem); return; }
++
++    if ([ModpackImportService airWarnForVanillaProfile:PLProfiles.current.profiles[self.versionTextField.text] name:self.versionTextField.text
++        confirmed:selection presenter:self resume:^(NSArray *choice){ [self airLaunchMinecraft:sender confirmingVanilla:choice]; }]) return;
++
+     // ★ [GAME-LANDSCAPE] 点启动（旧导航栏那条入口）⇒ 立刻锁横屏（幂等）。
+     //   位置：账号校验已通过、进入启动流程之前；失败/取消分支会 Exit 恢复。
+     AmeGameLandscapeLockEnter();
+diff --git a/Natives/LauncherRightPanelViewController.m b/Natives/LauncherRightPanelViewController.m
+index 71b58f38..719f4cad 100644
+--- a/Natives/LauncherRightPanelViewController.m
++++ b/Natives/LauncherRightPanelViewController.m
+@@ -5,6 +5,7 @@
+ #import "JavaGUIViewController.h"
+ #import "JavaLauncher.h"
+ #import "PLCrashView.h"
++#import "ModpackImportService.h"
+ #import "PLProfiles.h"
+ #import "LauncherPreferences.h"
+ #import "MinecraftResourceUtils.h"
+@@ -1161,6 +1162,10 @@ static void *ProgressObserverContext = &ProgressObserverContext;
+ }
+ 
+ - (void)launchGame {
++    [self airLaunchGameConfirmingVanilla:nil];
++}
++
++- (void)airLaunchGameConfirmingVanilla:(NSArray *)selection {
+     // 下载任务不再阻断启动。某些下载（如 Mod/光影）与游戏本体启动无依赖关系，
+     // 强制等待会造成"启动游戏过慢或无法启动"的体验问题。
+     BaseAuthenticator *currentAuth = BaseAuthenticator.current;
+@@ -1189,6 +1194,12 @@ static void *ProgressObserverContext = &ProgressObserverContext;
+         return;
+     }
+ 
++    NSString *packProblem = [ModpackImportService airLoaderProblemForProfile:PLProfiles.current.profiles[selectedProfile]];
++    if (packProblem) { [self showAlert:packProblem]; return; }
++
++    if ([ModpackImportService airWarnForVanillaProfile:PLProfiles.current.profiles[selectedProfile] name:selectedProfile
++        confirmed:selection presenter:self resume:^(NSArray *choice){ [self airLaunchGameConfirmingVanilla:choice]; }]) return;
++
+     // FCL 风格：记录最后游玩时间戳到 profile，供版本管理页显示
+     NSMutableDictionary *profiles = PLProfiles.current.profiles;
+     NSMutableDictionary *profile = [profiles[selectedProfile] mutableCopy];
+diff --git a/Natives/ModpackImportService.h b/Natives/ModpackImportService.h
+index 746205ce..08214960 100644
+--- a/Natives/ModpackImportService.h
++++ b/Natives/ModpackImportService.h
+@@ -24,6 +24,7 @@ typedef NS_ENUM(NSInteger, ModpackImportFormat) {
+     ModpackImportFormatPlainZip,   // .zip + 直接 .minecraft 目录
+ };
+ 
++@class UIViewController;
+ @interface ModpackImportService : NSObject
+ 
+ /// 取消信号：外部置为 YES 后，正在进行的 importModpack 会在下一个检查点停止
+@@ -46,6 +47,15 @@ typedef NS_ENUM(NSInteger, ModpackImportFormat) {
+              progress:(void (^_Nullable)(double progress, NSString *stageMessage))progress
+                 error:(NSError **)error;
+ 
++/// Read-only Play preflight; a matching legacy import is identified by its isolated directory.
+++ (nullable NSString *)airLoaderProblemForProfile:(NSDictionary *)profile;
++
++/// An unregistered isolated directory may have manually copied JARs, not an authoritative
++/// manifest. Warn on known vanilla and allow a one-time explicit vanilla launch.
+++ (BOOL)airWarnForVanillaProfile:(NSDictionary *)profile name:(NSString *)name
++                      confirmed:(nullable NSArray *)confirmed presenter:(UIViewController *)presenter
++                         resume:(void (^)(NSArray *selection))resume;
++
+ /// 获取已导入的整合包列表
+ - (NSArray<NSDictionary *> *)getImportedModpacks;
+ 
+diff --git a/Natives/ModpackImportService.m b/Natives/ModpackImportService.m
+index 65b55d72..31f06191 100644
+--- a/Natives/ModpackImportService.m
++++ b/Natives/ModpackImportService.m
+@@ -1203,13 +1203,12 @@ static NSString *ameSafeZipDestination(NSString *fileName, NSString *baseDir) {
+     NSString *gameDirAbsolute = [self absoluteGameDirForModpackId:modpackId];
+     NSString *gameDirRelative = [self relativeGameDirForModpackId:modpackId];
+ 
+-    // 清理可能存在的旧目录
+-    if ([fm fileExistsAtPath:gameDirAbsolute]) {
+-        [fm removeItemAtPath:gameDirAbsolute error:nil];
+-    }
++    // Never delete an older instance/take ownership of its saves on retry or collision.
+     NSError *dirError = nil;
+-    if (![fm createDirectoryAtPath:gameDirAbsolute
+-       withIntermediateDirectories:YES
++    if (![fm createDirectoryAtPath:gameDirAbsolute.stringByDeletingLastPathComponent
++        withIntermediateDirectories:YES attributes:nil error:&dirError] ||
++        ![fm createDirectoryAtPath:gameDirAbsolute
++       withIntermediateDirectories:NO
+                         attributes:nil
+                              error:&dirError]) {
+         if (error) *error = dirError;
+@@ -1676,9 +1675,8 @@ static NSString *ameSafeZipDestination(NSString *fileName, NSString *baseDir) {
+             ? [self.ameLocalRootPrefix stringByAppendingString:@"client-overrides"] : @"client-overrides";
+         [ModpackUtils archive:archive extractDirectory:clientOverridesDir toPath:destDir error:error];
+         if (error && *error) {
+-            // client-overrides 不存在不算错误
+-            NSLog(@"[ModpackImport] client-overrides extract (may not exist): %@", *error);
+-            *error = nil;
++            // No matching directory already succeeds. An actual extraction failure is fatal.
++            return NO;
+         }
+     }
+ 
+@@ -2937,6 +2935,72 @@ static NSString *ameSafeZipDestination(NSString *fileName, NSString *baseDir) {
+ 
+ #pragma mark - Get Imported Modpacks
+ 
+++ (NSString *)airLoaderProblemForProfile:(NSDictionary *)profile {
++    id dir = profile[@"gameDir"];
++    if (![dir isKindOfClass:NSString.class] || ![dir hasPrefix:@"./custom_gamedir/modrinth_"]) return nil;
++    NSArray *records = [NSUserDefaults.standardUserDefaults arrayForKey:kImportedModpacksKey];
++    for (id pack in records) {
++        if (![pack isKindOfClass:NSDictionary.class] || ![pack[@"format"] isEqual:@"modrinth"] ||
++            ![dir isEqual:pack[@"gameDirRelative"]]) continue;
++        NSString *loader = pack[@"loader"], *release = pack[@"loaderVersion"], *mc = pack[@"minecraftVersion"];
++        if (![loader isEqual:@"Fabric"] && ![loader isEqual:@"Quilt"]) continue;
++        if (!AirPackVersionToken(release) || !AirPackVersionToken(mc)) continue;
++        NSString *selected = profile[@"lastVersionId"];
++        id child = nil;
++        if (AirPackRelativePath(selected) && ![selected containsString:@"/"]) {
++            NSString *file = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", getenv("POJAV_GAME_DIR"), selected];
++            child = parseJSONFromFile(file);
++        }
++        // Accept an independently installed matching loader, not only the import's original id.
++        if (AirPackMetaProfileMatches(child, loader, release, mc) && [child[@"id"] isEqual:selected]) return nil;
++        return [NSString stringWithFormat:localize(@"air.pack.wrong_target", nil),
++                loader, release, mc, selected ?: @"?", pack[@"versionId"] ?: @"—"];
++    }
++    return nil; // Manual, vanilla and unregistered profiles: no pack requirement is known.
++}
++
++// Do not guess Fabric from a filename or automatically enable/swap a mod. Directory
++// enumeration only; no JAR is opened or executed. The user may want vanilla.
+++ (BOOL)airWarnForVanillaProfile:(NSDictionary *)profile name:(NSString *)name
++                      confirmed:(NSArray *)confirmed presenter:(UIViewController *)presenter
++                         resume:(void (^)(NSArray *selection))resume {
++    NSString *selected = profile[@"lastVersionId"];
++    if (!name.length || !AirPackRelativePath(selected) || [selected containsString:@"/"]) return NO;
++    NSString *root = amePCLVersionGameDirAbsolute(profile, selected);
++    if (!root.length || [root.stringByStandardizingPath isEqual:amePCLSharedGameDirAbsolute().stringByStandardizingPath]) return NO;
++    NSArray *selection = @[name, selected, root];
++    if ([selection isEqual:confirmed]) return NO;
++    NSString *mods = [root stringByAppendingPathComponent:@"mods"];
++    BOOL hasJar = NO;
++    for (NSString *file in [NSFileManager.defaultManager contentsOfDirectoryAtPath:mods error:nil]) {
++        if (![file.pathExtension.lowercaseString isEqual:@"jar"] || [file hasPrefix:@"."]) continue;
++        BOOL isDir = NO;
++        if ([NSFileManager.defaultManager fileExistsAtPath:[mods stringByAppendingPathComponent:file] isDirectory:&isDir] && !isDir) {
++            hasJar = YES; break;
++        }
++    }
++    if (!hasJar) return NO;
++    NSString *path = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", getenv("POJAV_GAME_DIR"), selected];
++    NSDictionary *meta = parseJSONFromFile(path);
++    if (![meta isKindOfClass:NSDictionary.class] || ![meta[@"id"] isEqual:selected] || meta[@"inheritsFrom"] ||
++        ![meta[@"mainClass"] isEqual:@"net.minecraft.client.main.Main"] ||
++        (![meta[@"type"] isEqual:@"release"] && ![meta[@"type"] isEqual:@"snapshot"])) return NO;
++    for (id lib in [meta[@"libraries"] isKindOfClass:NSArray.class] ? meta[@"libraries"] : @[]) {
++        NSString *coord = [lib isKindOfClass:NSDictionary.class] ? lib[@"name"] : nil;
++        if ([coord isKindOfClass:NSString.class] &&
++            ([coord hasPrefix:@"net.fabricmc:fabric-loader:"] || [coord hasPrefix:@"org.quiltmc:quilt-loader:"] ||
++             [coord hasPrefix:@"net.minecraftforge:"] || [coord hasPrefix:@"net.neoforged:"])) return NO;
++    }
++    UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"air.pack.vanilla_title", nil)
++        message:[NSString stringWithFormat:localize(@"air.pack.vanilla_message", nil), selected]
++        preferredStyle:UIAlertControllerStyleAlert];
++    [alert addAction:[UIAlertAction actionWithTitle:localize(@"resman.common.cancel",nil) style:UIAlertActionStyleCancel handler:nil]];
++    [alert addAction:[UIAlertAction actionWithTitle:localize(@"air.pack.play_vanilla",nil) style:UIAlertActionStyleDefault
++        handler:^(__unused UIAlertAction *action){ resume(selection); }]];
++    [presenter presentViewController:alert animated:YES completion:nil];
++    return YES;
++}
++
+ - (NSArray<NSDictionary *> *)getImportedModpacks {
+     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+     NSArray *modpacks = [defaults objectForKey:kImportedModpacksKey];
+diff --git a/Natives/PLCrashView.m b/Natives/PLCrashView.m
+index ce2bf2f7..e567942d 100644
+--- a/Natives/PLCrashView.m
++++ b/Natives/PLCrashView.m
+@@ -1,4 +1,5 @@
+ #import "PLCrashView.h"
++#import "AirFabricDiagnosis.h"
+ // ★ [GLASS-LIQUID] 材质统一走风格层(AmeGlassEffect):iOS≥26 ⇒ 系统 UIGlassEffect
+ #import "UIKit+GlassSurface.h"
+ #import "PLLogOutputView.h"
+@@ -12,6 +13,7 @@
+ @property (nonatomic, assign) int exitCode;
+ @property (nonatomic, copy) NSString *customTitle;
+ @property (nonatomic, copy) NSString *customReason;
++@property (nonatomic, copy) NSString *airAnalysisLog;
+ 
+ // 崩溃类型分析（参照 HMCL 的崩溃分析器，提供更精确的崩溃分类和建议）
+ typedef NS_ENUM(NSInteger, CrashType) {
+@@ -20,6 +22,7 @@ typedef NS_ENUM(NSInteger, CrashType) {
+     CrashTypeSegfault,           // 段错误（JNI/原生库）
+     CrashTypeAbort,              // 程序异常终止
+     CrashTypeTerminated,         // 被外部信号终止
++    CrashTypeFabricResolution,
+     CrashTypeModConflict,        // Mod 冲突
+     CrashTypeMissingLibrary,     // 缺失库文件
+     CrashTypeJavaVersionMismatch,// Java 版本不匹配
+@@ -566,6 +569,9 @@ static NSString *const kGitHubIssuesURL = @"https://github.com/herbrine8403/Amet
+             [result addObject:@{@"icon": @"cpu", @"text": localize(@"crash.suggestion.abort_renderer", @"尝试切换渲染器")}];
+             [result addObject:@{@"icon": @"arrow.clockwise", @"text": localize(@"crash.suggestion.abort_restart", @"重启启动器后重试")}];
+             break;
++        case CrashTypeFabricResolution:
++            [result addObject:@{@"icon":@"info.circle", @"text":localize(@"air.fabric.suggestion", nil)}];
++            break;
+         case CrashTypeModConflict:
+             [result addObject:@{@"icon": @"trash", @"text": localize(@"crash.suggestion.modconflict_remove", @"移除最近添加的 Mod")}];
+             [result addObject:@{@"icon": @"info.circle", @"text": localize(@"crash.suggestion.modconflict_check", @"检查 Mod 版本兼容性（Forge/Fabric/API 版本）")}];
+@@ -625,6 +631,17 @@ static NSString *const kGitHubIssuesURL = @"https://github.com/herbrine8403/Amet
+         return;
+     }
+ 
++    // A loader refusal is actionable evidence, unlike incidental AWT/renderer errors.
++    if (_exitCode == 1) {
++        NSData *bytes = [logContent dataUsingEncoding:NSUTF8StringEncoding];
++        char detail[1400];
++        if (AirFabricResolution(bytes.bytes, bytes.length, detail, sizeof(detail))) {
++            self.crashType = CrashTypeFabricResolution;
++            self.crashDetail = [NSString stringWithUTF8String:detail];
++            return;
++        }
++    }
++
+     // 2. OOM（SIGKILL 或日志含 OOM 关键词）
+     if ([self isOOMCrash]) {
+         self.crashType = CrashTypeOOM;
+@@ -911,8 +928,7 @@ static NSString *const kGitHubIssuesURL = @"https://github.com/herbrine8403/Amet
+ #pragma mark - Log Content
+ 
+ - (void)loadLogContent {
+-    NSString *latestlogPath = [NSString stringWithFormat:@"%s/latestlog.txt", getenv("POJAV_HOME")];
+-    NSString *logContent = [NSString stringWithContentsOfFile:latestlogPath encoding:NSUTF8StringEncoding error:nil];
++    NSString *logContent = [self readLatestLogForAnalysis];
+ 
+     if (!logContent || logContent.length == 0) {
+         _logTextView.text = nil;
+@@ -944,13 +960,34 @@ static NSString *const kGitHubIssuesURL = @"https://github.com/herbrine8403/Amet
+ 
+ /// 读取 latestlog.txt 的内容（用于崩溃原因分析）
+ - (NSString *)readLatestLogForAnalysis {
+-    static NSString *cachedLog = nil;
+-    static dispatch_once_t onceToken;
+-    dispatch_once(&onceToken, ^{
+-        NSString *latestlogPath = [NSString stringWithFormat:@"%s/latestlog.txt", getenv("POJAV_HOME")];
+-        cachedLog = [NSString stringWithContentsOfFile:latestlogPath encoding:NSUTF8StringEncoding error:nil] ?: @"";
+-    });
+-    return cachedLog;
++    if (!self.airAnalysisLog) {
++        NSString *path = [NSString stringWithFormat:@"%s/latestlog.txt", getenv("POJAV_HOME")];
++        NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:path];
++        NSString *tail = nil;
++        if (file) @try {
++            const NSUInteger limit = 512 * 1024;
++            unsigned long long size = [file seekToEndOfFile];
++            [file seekToFileOffset:size > limit ? size-limit : 0];
++            NSData *data = [file readDataOfLength:limit];
++            const char *begin = data.bytes;
++            NSUInteger drop = 0;
++            if (size > limit && data.length) {
++                const char *nl = memchr(begin, '\n', data.length);
++                if (nl) drop = (NSUInteger)(nl-begin+1);
++                else while (drop < data.length && ((unsigned char)begin[drop] & 0xc0)==0x80) ++drop;
++            }
++            if (data.length > drop) {
++                tail = [[NSString alloc] initWithBytes:begin+drop length:data.length-drop encoding:NSUTF8StringEncoding];
++                if (!tail) tail = [[NSString alloc] initWithBytes:begin+drop length:data.length-drop encoding:NSISOLatin1StringEncoding];
++            }
++        } @catch (NSException *exception) {
++            NSLog(@"[Air] Could not read the latest log: %@", exception.name);
++        } @finally {
++            [file closeFile];
++        }
++        self.airAnalysisLog = tail ?: @"";
++    }
++    return self.airAnalysisLog;
+ }
+ 
+ /// 判断是否为 OOM（内存不足）崩溃
+@@ -1006,6 +1043,9 @@ static NSString *const kGitHubIssuesURL = @"https://github.com/herbrine8403/Amet
+         case CrashTypeTerminated:
+             reason = localize(@"crash.reason.terminated", nil);
+             break;
++        case CrashTypeFabricResolution:
++            reason = localize(@"air.fabric.reason", nil);
++            break;
+         case CrashTypeModConflict:
+             reason = localize(@"crash.reason.mod_conflict", @"Mod 冲突导致崩溃（NoSuchMethodError/ClassCastException 等）");
+             break;
+diff --git a/Natives/installer/modpack/ModpackUtils.m b/Natives/installer/modpack/ModpackUtils.m
+index 64a1df3c..151b28f2 100644
+--- a/Natives/installer/modpack/ModpackUtils.m
++++ b/Natives/installer/modpack/ModpackUtils.m
+@@ -48,22 +48,28 @@ static NSString *ameSafeZipDestination(NSString *fileName, NSString *baseDir) {
+ @implementation ModpackUtils
+ 
+ + (void)archive:(UZKArchive *)archive extractDirectory:(NSString *)dir toPath:(NSString *)path error:(NSError *__autoreleasing*)error {
++    NSString *prefix = [dir stringByAppendingString:@"/"];
++    __block NSError *entryError = nil;
++    NSError *archiveError = nil;
+     [archive performOnFilesInArchive:^(UZKFileInfo *fileInfo, BOOL *stop) {
+-        if (![fileInfo.filename hasPrefix:dir] ||
+-            fileInfo.filename.length <= dir.length) {
++        if (![fileInfo.filename hasPrefix:prefix] ||
++            fileInfo.filename.length <= prefix.length) {
+             return;
+         }
+-        NSString *fileName = [fileInfo.filename substringFromIndex:dir.length+1];
++        NSString *fileName = [fileInfo.filename substringFromIndex:prefix.length];
+         // zip-slip 防护（见 ameSafeZipDestination）：此前是裸拼接，
+         // 含 ".." 的条目可写到解压根目录之外。nil 表示该条目不安全，跳过。
+         NSString *destItemPath = ameSafeZipDestination(fileName, path);
+         if (destItemPath == nil) {
++            entryError = [NSError errorWithDomain:@"ModpackImportError" code:4010
++                userInfo:@{NSLocalizedDescriptionKey:@"Invalid path in pack overrides."}];
++            *stop = YES;
+             return;
+         }
+         NSString *destDirPath = fileInfo.isDirectory ? destItemPath : destItemPath.stringByDeletingLastPathComponent;
+         BOOL createdDir = [NSFileManager.defaultManager createDirectoryAtPath:destDirPath
+             withIntermediateDirectories:YES
+-            attributes:nil error:error];
++            attributes:nil error:&entryError];
+         if (!createdDir) {
+             *stop = YES;
+             return;
+@@ -71,13 +77,14 @@ static NSString *ameSafeZipDestination(NSString *fileName, NSString *baseDir) {
+             return;
+         }
+ 
+-        NSData *data = [archive extractData:fileInfo error:error];
+-        BOOL written = [data writeToFile:destItemPath options:NSDataWritingAtomic error:error];
++        NSData *data = [archive extractData:fileInfo error:&entryError];
++        BOOL written = [data writeToFile:destItemPath options:NSDataWritingAtomic error:&entryError];
+         *stop = !data || !written;
+         if (!*stop) {
+             NSLog(@"[ModpackDL] Extracted %@", fileInfo.filename);
+         }
+-    } error:error];
++    } error:&archiveError];
++    if (error) *error = entryError ?: archiveError;
+ }
+ 
+ + (NSDictionary *)infoForDependencies:(NSDictionary *)dependency {
+diff --git a/Natives/resources/en.lproj/Localizable.strings b/Natives/resources/en.lproj/Localizable.strings
+index 5f03f243..a0d7c123 100644
+--- a/Natives/resources/en.lproj/Localizable.strings
++++ b/Natives/resources/en.lproj/Localizable.strings
+@@ -2293,3 +2293,10 @@
+ "ai.prompt.save" = "Save";
+ "ai.prompt.hint" = "These instructions apply to each Air AI conversation.";
+ "ai.prompt.placeholder" = "Message Air…";
++
++"air.fabric.reason" = "Fabric could not resolve the installed mods.";
++"air.fabric.suggestion" = "Check the mods and versions Fabric named against this pack release. Nothing was changed.";
++"air.pack.wrong_target" = "This pack requires %@ %@ for Minecraft %@. Selected version: %@. In the profile editor, select its installed loader version (%@) or another matching loader. No files have been changed.";
++"air.pack.vanilla_title" = "Launch without mods?";
++"air.pack.vanilla_message" = "This isolated instance contains mod JARs, but version %@ starts vanilla Minecraft. To use the mods, cancel and select the pack’s loader version for this same game directory. Air has not checked which mods are compatible.";
++"air.pack.play_vanilla" = "Play vanilla this time";
+diff --git a/tests/air_fabric_diagnosis.c b/tests/air_fabric_diagnosis.c
+new file mode 100644
+index 00000000..3b781c7d
+--- /dev/null
++++ b/tests/air_fabric_diagnosis.c
+@@ -0,0 +1,40 @@
++#include "AirFabricDiagnosis.h"
++#include <assert.h>
++#include <stdio.h>
++#define MATCH(x) AirFabricResolution(x,strlen(x),o,sizeof(o))
++int main(void) {
++    char o[1400];
++    const char *report = "Launching Minecraft custom\n[main/WARN]: Mod resolution failed\n"
++       "[main/INFO]: Immediate reason: [HARD_DEP_NO_CANDIDATE Widget]\n"
++       "net.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other!\n"
++       "A potential solution has been determined:\r\n\t - Install library X, version 1.2 or later.\r\n"
++       "More details:\n - Mod 'MyWidget' (widget) 1.2 requires version 1.2 of library X, which is missing!\n"
++       "[main/WARN]: Failed to open the error gui!\njava.lang.NoClassDefFoundError: java/awt/Graphics\n";
++    assert(MATCH(report));
++    assert(strstr(o,"MyWidget") && strstr(o,"1.2") && !strstr(o,"Install library X"));
++    assert(!strstr(o,"Graphics") && !strstr(o,"HARD_DEP"));
++    assert(!MATCH("[main/WARN]: Warnings were found!\n - Mod 'Appropriate' recommends Foo"));
++    assert(!MATCH("Loading 330 mods\n - Mod 'Fine'\n[main/INFO]: Done"));
++    assert(!MATCH("Mod resolution failed\nLaunching Minecraft vanilla\njava.lang.LinkageError"));
++    assert(!MATCH("Failed to open the error gui!\njava.lang.NoClassDefFoundError"));
++    assert(MATCH("Mod resolution failed\n[main/INFO]: Immediate reason: [CONFLICT X Y]\n"));
++    assert(strstr(o,"CONFLICT X Y")); assert(MATCH("Incompatible mods found!")); assert(strstr(o,"full log"));
++    const char *big = "Mod resolution failed\n - Mod 'A'\n - Mod 'B'\n - Mod 'C'\n - Mod 'D'\n - Mod 'E'\n";
++    assert(MATCH(big)); assert(strstr(o,"'D'") && !strstr(o,"'E'"));
++    // Two dependency detail lines observed in the reported 26.3 case.
++    const char *real = "[main/WARN]: Mod resolution failed\n"
++        " - Replace mod 'Sodium' (sodium) 0.9.3+mc26.3 with version 0.9.3- or later that is compatible with:\n"
++        " - Mod 'Sodium' (sodium) 0.9.3+mc26.3 is incompatible with any version before 1.9.2 of mod 'More Culling' (moreculling), yet a conflicting version is present: 1.9.1!\n"
++        " - Mod 'Sodium' (sodium) 0.9.3+mc26.3 is incompatible with version 1.4.0 or earlier of mod 'BBE' (betterblockentities), yet a conflicting version is present: 1.4.0+mc26.3!\n";
++    assert(MATCH(real)); assert(strstr(o,"1.9.1!") && strstr(o,"1.9.2") && strstr(o,"1.4.0+mc26.3!") && !strstr(o,"Replace mod"));
++    assert(MATCH("Incompatible mods found!\n - Install module X"));
++    assert(strstr(o,"Install module X"));
++    char tiny[2]; assert(AirFabricResolution(big,strlen(big),tiny,sizeof(tiny)) < sizeof(tiny));
++    assert(AirKnotClientMatches("Fabric","net.fabricmc.loader.impl.launch.knot.KnotClient"));
++    assert(AirKnotClientMatches("Fabric","net.fabricmc.loader.launch.knot.KnotClient"));
++    assert(AirKnotClientMatches("Quilt","org.quiltmc.loader.impl.launch.knot.KnotClient"));
++    assert(!AirKnotClientMatches("Fabric","org.quiltmc.loader.impl.launch.knot.KnotClient"));
++    assert(!AirKnotClientMatches("Fabric","net.minecraft.client.main.Main"));
++    assert(!AirKnotClientMatches("Fabric","net.fabricmc.loader.impl.launch.knot.KnotServer"));
++    puts("PASS Fabric loader mains, incompatible dependency facts, stale launches, warnings and bounded output");
++}
+diff --git a/tests/air_pack_requirements.m b/tests/air_pack_requirements.m
+index 76729914..3efd60f4 100644
+--- a/tests/air_pack_requirements.m
++++ b/tests/air_pack_requirements.m
+@@ -15,6 +15,17 @@ int main(void) {
+             CHECK(!AirPackMetaProfileMatches(p, @"Fabric", version, @"1.21.1"));
+             CHECK(!AirPackMetaProfileMatches(p, @"Fabric", @"123.0.0", @"26.4.1"));
+         }
++        // A correct Maven coordinate cannot make a vanilla or server main load client mods.
++        NSMutableDictionary *chosen = [@{@"id":@"custom", @"inheritsFrom":@"26.3", @"mainClass":@"net.minecraft.client.main.Main",
++            @"libraries":@[@{@"name":@"net.fabricmc:fabric-loader:0.19.5"}]} mutableCopy];
++        CHECK(!AirPackMetaProfileMatches(chosen, @"Fabric", @"0.19.5", @"26.3"));
++        chosen[@"mainClass"] = @"net.fabricmc.loader.impl.launch.knot.KnotServer";
++        CHECK(!AirPackMetaProfileMatches(chosen, @"Fabric", @"0.19.5", @"26.3"));
++        chosen[@"mainClass"] = @"net.fabricmc.loader.impl.launch.knot.KnotClient";
++        CHECK(AirPackMetaProfileMatches(chosen, @"Fabric", @"0.19.5", @"26.3"));
++        chosen[@"mainClass"] = @"net.fabricmc.loader.launch.knot.KnotClient";
++        CHECK(AirPackMetaProfileMatches(chosen, @"Fabric", @"0.19.5", @"26.3"));
++        CHECK(!AirPackMetaProfileMatches(chosen, @"Fabric", @"0.19.6", @"26.3"));
+         NSDictionary *q = @{@"inheritsFrom":@"1.20.1", @"mainClass":@"org.quiltmc.loader.impl.launch.knot.KnotClient",
+             @"libraries":@[@{@"name":@"org.quiltmc:quilt-loader:0.26.4"}]};
+         CHECK(AirPackMetaProfileMatches(q, @"Quilt", @"0.26.4", @"1.20.1"));
+diff --git a/tests/test_air_pack_play_flow.py b/tests/test_air_pack_play_flow.py
+new file mode 100644
+index 00000000..cd427010
+--- /dev/null
++++ b/tests/test_air_pack_play_flow.py
+@@ -0,0 +1,24 @@
++"""Portable wiring tests, not a simulator or an iPhone launch."""
++from pathlib import Path
++def code(file):return (Path(__file__).resolve().parents[1]/"Natives"/file).read_text()
++modern = code("LauncherRightPanelViewController.m").split("- (void)launchGame {",1)[1]
++old = code("LauncherNavigationController.m").split("- (void)launchMinecraft:(UIButton *)sender {",1)[1]
++for entry in [modern,old]:
++    assert entry.index("airLoaderProblemForProfile") < entry.index("airWarnForVanillaProfile") < entry.index("AmeGameLandscapeLockEnter()")
++svc=code("ModpackImportService.m"); guard=svc.split("+ (NSString *)airLoaderProblemForProfile:",1)[1].split("// Do not guess Fabric",1)[0]
++assert 'gameDirRelative' in guard and 'parseJSONFromFile' in guard and 'AirPackMetaProfileMatches' in guard
++assert not any(k in guard for k in ("setObject:", "removeItem", "moveItem", "writeToFile"))
++warning=svc.split("+ (BOOL)airWarnForVanillaProfile:",1)[1].split("- (NSArray<NSDictionary *> *)getImportedModpacks",1)[0]
++assert "[selection isEqual:confirmed]" in warning and "UIAlertActionStyleCancel" in warning and "resume(selection)" in warning
++assert 'amePCLVersionGameDirAbsolute' in warning and 'net.minecraft.client.main.Main' in warning and '@"jar"' in warning
++assert "airWarnForVanillaProfile" not in code("SurfaceViewController.m")
++x=svc.split("// Never delete an older instance",1)[1].split("// 创建 mods",1)[0]
++assert "removeItem" not in x and "withIntermediateDirectories:NO" in x
++assert "clientOverridesDir" in svc and "An actual extraction failure is fatal" in svc
++u=code("installer/modpack/ModpackUtils.m");assert "hasPrefix:prefix" in u and "entryError ?: archiveError" in u
++crash=code("PLCrashView.m");crash=crash.split("- (void)analyzeCrashType {",1)[1].split("- (NSString *)extractLineContaining",1)[0]
++assert crash.index("AirFabricResolution(")<crash.index("[self isOOMCrash]")
++launch=code("JavaLauncher.m");assert 'PUSH_MARGV_LITERAL("-Dfabric.noGui=true");' in launch
++assert 'AirKnotClientMatches("Fabric"' in launch
++assert '[PLCrashView showWithExitCode:code]' in code("PLLogOutputView.m")
++print("PASS: verified import and both native Play/crash routes are wired (source-level)")

@@ -1,16 +1,16 @@
-name: Minecraft 26.4 iOS mobile maintenance
+name: Air v9 iOS compatibility
 
 on:
   push:
-    branches: [minecraft-26.4-ios]
-    paths: ['.github/workflows/minecraft-26.4-ios.yml', 'compatibility/**', 'mobile-controls/**', 'maintenance/**']
+    branches: [air-v9]
+    paths: ['.github/workflows/minecraft-26.4-ios.yml', 'compatibility/**', 'mobile-controls/**', 'maintenance/**', 'tooling/v9/**']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: minecraft-264-ios-maintenance
+  group: air-v9-ios
   cancel-in-progress: true
 
 jobs:
@@ -20,10 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            label: apple-silicon
-          - runner: macos-26
-            label: apple-silicon-macos26
+          # v8's Intel host successfully produced the arm64 iPhone package.
+          # Avoid two simultaneous builds of the same target.
           - runner: macos-15-intel
             label: intel
     runs-on: ${{ matrix.runner }}
@@ -62,6 +60,7 @@ jobs:
           trap 'rm -rf "$temp"' EXIT
           out="$PWD/air-src/Natives/resources/air-desktop-menu-guard.jar"
           printf 'Premain-Class: air.compat.DesktopMenuGuard\n' > "$temp/manifest"
+          printf 'AIR_TEST_JAVA_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
           javac --release 25 -d "$temp/agent" tooling/DesktopMenuGuard.java
           jar --create --file "$out" --manifest "$temp/manifest" -C "$temp/agent" .
           cat > "$temp/MacosUtil.java" <<'JAVA'
@@ -159,103 +158,12 @@ jobs:
             cmp "$temp/$preset" "Natives/resources/controlmap/$preset"
           done
 
-      - name: Build signed JNA for the 26.4 family
+      - name: Build signed JNA 5.13 for iOS
         shell: bash
         run: |
           set -euo pipefail
-          git -C air-src apply --check ../tooling/jna-264.patch
-          git -C air-src apply ../tooling/jna-264.patch
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path("air-src/Natives/JavaLauncher.m")
-          source = path.read_text()
-          anchor = '                PUSH_MARGV_LITERAL("-Djna.boot.library.name=airjnidispatch513");'
-          if source.count(anchor) != 1:
-              raise SystemExit("Expected one vanilla 26.4 launch hook")
-          guard = [
-              '                NSString *menuGuard = [[frameworksPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"air-desktop-menu-guard.jar"];',
-              '                if ([NSFileManager.defaultManager fileExistsAtPath:menuGuard]) {',
-              '                    PUSH_MARGV_FORMAT(@"-javaagent:%@=ios", menuGuard);',
-              '                }',
-          ]
-          path.write_text(source.replace(anchor, anchor + "\n" + "\n".join(guard)))
-          PY
           bash -n tooling/build-ios-jna.sh
           bash tooling/build-ios-jna.sh "$PWD/air-src/Natives/resources/Frameworks/libairjnidispatch513.dylib" "$PWD/air-src/Natives/resources/ThirdPartyNotices"
-
-      - name: Scope compatibility to resolved Vanilla and Fabric targets
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp tooling/v8/AirCompat264.h air-src/Natives/AirCompat264.h
-          python3 - <<'PY'
-          from pathlib import Path
-          def replace_one(data, old, new):
-              if data.count(old) != 1:
-                  raise SystemExit("Expected one source anchor: " + old)
-              return data.replace(old, new)
-          download = Path("air-src/Natives/MinecraftResourceDownloadTask.m")
-          data = '#import "AirCompat264.h"\n' + download.read_text()
-          anchor = '        if (self.metadata[@"inheritsFrom"]) {'
-          data = replace_one(data, anchor, '        [self.metadata removeObjectForKey:AirCompat264FabricMarker];\n' + anchor)
-          anchor = '                [MinecraftResourceUtils processVersion:self.metadata inheritsFrom:inheritsFromDict];'
-          data = replace_one(data, anchor,
-              '                NSString *airFabBase = AirCompat264FabricBase(self.metadata, inheritsFromDict);\n'
-              '                [inheritsFromDict removeObjectForKey:AirCompat264FabricMarker];\n' + anchor +
-              '\n                if (airFabBase) inheritsFromDict[AirCompat264FabricMarker] = airFabBase;')
-          download.write_text(data)
-          launcher = Path("air-src/Natives/JavaLauncher.m")
-          data = '#import "AirCompat264.h"\n' + launcher.read_text()
-          old = '''    // Use the packaged JNA 5.13 ABI only for vanilla 26.4 point releases.
-              // The unique name prevents older or modded profiles from loading this ABI implicitly.
-              if ([launchTarget isKindOfClass:NSDictionary.class]) {
-                  NSString *jnaVersionId = [launchTarget[@"id"] description];
-                  if (jnaVersionId.length > 0 &&
-                      [jnaVersionId rangeOfString:@"^26[.]4([.][0-9]+)?$" options:NSRegularExpressionSearch].location != NSNotFound) {'''
-          new = '''    // Match the resolved vanilla base, not an arbitrary custom profile name.
-              if ([launchTarget isKindOfClass:NSDictionary.class]) {
-                  NSString *jnaVersionId = AirCompat264BaseForLaunch(launchTarget);
-                  NSUInteger jnaCount = 0;
-                  BOOL jnaMismatch = NO;
-                  for (NSDictionary *entry in launchTarget[@"libraries"]) {
-                      NSString *name = entry[@"name"];
-                      if (![name hasPrefix:@"net.java.dev.jna:jna:"]) continue;
-                      ++jnaCount;
-                      if (![name isEqualToString:@"net.java.dev.jna:jna:5.13.0"]) jnaMismatch = YES;
-                  }
-                  if (jnaVersionId && jnaCount == 1 && !jnaMismatch) {'''
-          data = replace_one(data, old, new)
-          launcher.write_text(data)
-          PY
-          temp="$(mktemp -d)"
-          trap 'rm -rf "$temp"' EXIT
-          cat > "$temp/test.m" <<'OBJC'
-          #import "AirCompat264.h"
-          int main(void) {
-              @autoreleasepool {
-                  NSDictionary *vanilla = @{@"id":@"26.4.1", @"type":@"release", @"mainClass":@"net.minecraft.client.main.Main"};
-                  NSMutableDictionary *fabric = [@{@"id":@"fabric-loader-0.20.1-26.4.1",
-                      @"inheritsFrom":@"26.4.1", @"mainClass":@"net.fabricmc.loader.impl.launch.knot.KnotClient",
-                      @"libraries":@[@{@"name":@"net.fabricmc:fabric-loader:0.20.1"}]} mutableCopy];
-                  if (![AirCompat264BaseForLaunch(vanilla) isEqual:@"26.4.1"]) return 1;
-                  if (AirCompat264BaseForLaunch(fabric)) return 2;
-                  fabric[AirCompat264FabricMarker] = AirCompat264FabricBase(fabric, vanilla);
-                  if (![AirCompat264BaseForLaunch(fabric) isEqual:@"26.4.1"]) return 3;
-                  fabric[@"inheritsFrom"] = @"26.3";
-                  if (AirCompat264BaseForLaunch(fabric) || AirCompat264FabricBase(fabric, vanilla)) return 4;
-                  fabric[@"inheritsFrom"] = @"26.4.1";
-                  fabric[@"libraries"] = @[@{@"name":@"net.fabricmc:fabric-loader:0.19.0"}];
-                  if (![AirCompat264FabricBase(fabric, vanilla) isEqual:@"26.4.1"]) return 5;
-                  fabric[@"libraries"] = @[@{@"name":@"net.fabricmc:fabric-loader:unrecognized"}];
-                  if (AirCompat264FabricBase(fabric, vanilla)) return 7;
-                  fabric[@"mainClass"] = @"another.loader.Main";
-                  if (AirCompat264BaseForLaunch(fabric)) return 6;
-              }
-              return 0;
-          }
-          OBJC
-          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I tooling/v8 "$temp/test.m" -o "$temp/test"
-          "$temp/test"
 
       - name: Apply and test Modrinth and launcher cleanup
         working-directory: air-src
@@ -282,6 +190,41 @@ jobs:
           "$temp/pack-requirements"
           cc -std=c99 -I Natives tests/air_runtime_choice.c -o "$temp/runtime-choice"
           "$temp/runtime-choice"
+
+      - name: Apply and test Air v9 startup fixes
+        working-directory: air-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          for patch in download-and-package metallum-reporter pack-launch session-resume one-instance-mod; do
+            git apply --check "../tooling/v9/$patch.patch"
+            git apply "../tooling/v9/$patch.patch"
+          done
+          python3 ../tooling/v9/jna/apply.py .
+          python3 ../tooling/v9/java/patch-java.py .
+          python3 ../tooling/v9/check-download-and-package.py .
+          testdir="$(mktemp -d)"
+          trap 'rm -rf "$testdir"' EXIT
+          cc -std=c99 -I Natives tests/air_fabric_diagnosis.c -o "$testdir/fabric-diagnosis"
+          "$testdir/fabric-diagnosis"
+          cc -std=gnu99 -I ../tooling/v9/java ../tooling/v9/java/test-preflight.c -o "$testdir/java-preflight"
+          (cd "$testdir" && ./java-preflight)
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I Natives tests/air_pack_requirements.m -o "$testdir/pack-requirements"
+          "$testdir/pack-requirements"
+          python3 tests/test_air_pack_play_flow.py
+          python3 ../tooling/v9/test_session_resume.py .
+          python3 scripts/mobile_controls/test_shift_click.py .
+          cc -std=c99 -I Natives tests/air_one_mod_swap.c -o "$testdir/mod-swap"
+          (cd "$testdir" && ./mod-swap)
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I Natives tests/air_one_mod_plan.m -o "$testdir/mod-plan"
+          "$testdir/mod-plan"
+          export JAVA_HOME="$AIR_TEST_JAVA_HOME"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          python3 ../tooling/v9/test-metallum-reporter.py .
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar \
+            -o "$testdir/jna-5.13.0.jar"
+          python3 ../tooling/v9/jna/test_game_launch.py . "$testdir/jna-5.13.0.jar"
 
       - name: Stage verified MoltenVK 1.4.2 for iOS
         shell: bash
@@ -337,7 +280,7 @@ jobs:
           install += f'\t/usr/bin/install -m 755 "{vk_src}" "{vk_dst}"\n\t/usr/bin/codesign --verify --strict "{vk_dst}"\n'
           path.write_text(source.replace(anchor, install + anchor))
           PY
-          gmake -j"$(sysctl -n hw.ncpu)" package PLATFORM=2
+          gmake -j"$(sysctl -n hw.ncpu)" package PLATFORM=2 PACKAGE_RUNTIME_ZIP=0
 
       - name: Verify package and record provenance
         shell: bash
@@ -346,12 +289,12 @@ jobs:
           mkdir -p output
           python3 - <<'PY'
           from pathlib import Path
-          import hashlib, json, os, plistlib, shutil, subprocess, tempfile, zipfile
+          import hashlib, io, json, os, plistlib, shutil, subprocess, tempfile, zipfile
 
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-Minecraft-26.4-maintenance-v8.ipa")
+          artifact = Path("output/Air-v9.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
               files = ipa.namelist()
@@ -368,6 +311,13 @@ jobs:
                   if archs != ["arm64"]:
                       raise SystemExit(f"Expected an arm64 iPhone executable, found {archs}")
               app_dir = plist_path.rsplit("/", 1)[0]
+              with zipfile.ZipFile(io.BytesIO(ipa.read(app_dir + "/libs/launcher.jar"))) as launcher:
+                  if not launcher.read("net/kdt/pojavlaunch/AirSignedJna.class"):
+                      raise SystemExit("Packaged launcher lacks the verified JNA selector")
+              for major in (8, 17, 21, 25):
+                  runtime = f"{app_dir}/java_runtimes/java-{major}-openjdk"
+                  if not ipa.read(runtime + "/release") or not ipa.getinfo(runtime + "/lib/server/libjvm.dylib").file_size:
+                      raise SystemExit(f"Missing packaged Java {major} runtime")
               jna_path = app_dir + "/Frameworks/libairjnidispatch513.dylib"
               guard = "air-desktop-menu-guard.jar"
               if ipa.read(app_dir + "/" + guard) != Path("air-src/Natives/resources", guard).read_bytes():
@@ -422,12 +372,12 @@ jobs:
               "verified": "built and inspected; no iPhone gameplay test"
           }, indent=2) + "\n")
           PY
-          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-Minecraft-26.4-maintenance-v8.ipa
+          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v9.ipa
 
       - name: Upload IPA and provenance
         uses: actions/upload-artifact@v4
         with:
-          name: minecraft-26.4-ios-maintenance-v8-${{ matrix.label }}
+          name: air-v9-ios-${{ matrix.label }}
           path: output/
           if-no-files-found: error
           compression-level: 0

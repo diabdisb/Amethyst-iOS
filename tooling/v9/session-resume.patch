@@ -1,0 +1,285 @@
+diff --git a/Natives/AirSceneGate.h b/Natives/AirSceneGate.h
+new file mode 100644
+index 00000000..3fd5b4e8
+--- /dev/null
++++ b/Natives/AirSceneGate.h
+@@ -0,0 +1,27 @@
++#pragma once
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++
++// One gate for the embedded game scene. Never hold its mutex across a driver
++// call or UIKit dispatch, and never wait on the thread that delivers scene events.
++typedef struct {
++    atomic_bool inactive;
++    pthread_mutex_t lock;
++    pthread_cond_t ready;
++} AirSceneGate;
++#define AIR_SCENE_GATE_INIT { false, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER }
++static inline void airSceneGateSet(AirSceneGate *g, bool inactive) {
++    pthread_mutex_lock(&g->lock);
++    atomic_store(&g->inactive, inactive);
++    if (!inactive) pthread_cond_broadcast(&g->ready);
++    pthread_mutex_unlock(&g->lock);
++}
++static inline bool airSceneGateAllow(AirSceneGate *g, bool mainThread) {
++    if (!atomic_load(&g->inactive)) return true;
++    if (mainThread) return false;
++    pthread_mutex_lock(&g->lock);
++    while (atomic_load(&g->inactive)) pthread_cond_wait(&g->ready, &g->lock);
++    pthread_mutex_unlock(&g->lock);
++    return true;
++}
+diff --git a/Natives/SceneDelegate.m b/Natives/SceneDelegate.m
+index f1439fa5..9fde5a9f 100644
+--- a/Natives/SceneDelegate.m
++++ b/Natives/SceneDelegate.m
+@@ -12,9 +12,13 @@
+ #import "TerracottaManager.h"
+ #import "TerracottaBridge.h"
+ 
++#import "SurfaceViewController.h"
++extern BOOL Amethyst_EnforceSDL3Presentation(void);
+ extern UIWindow *mainWindow;
+ 
+ @interface SceneDelegate ()
++@property(nonatomic) BOOL airHeldSwap;
++@property(nonatomic, weak) UIView *airInactiveSurface;
+ @end
+ 
+ @implementation SceneDelegate
+@@ -220,20 +224,55 @@ extern UIWindow *mainWindow;
+ }
+ 
+ - (void)sceneDidDisconnect:(UIScene *)scene {
++    if (self.airHeldSwap) {
++        self.airHeldSwap = NO;
++        self.airInactiveSurface = nil;
++        AirGameSceneSetInactive(false); // tearing down must not strand a worker
++    }
+     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"UIThemeChanged" object:nil];
+ }
+ 
++// A control-center interruption can resign without backgrounding. A full
++// app switch delivers both; send one loss and one gain per owned transition.
++- (void)airSuspendGameInScene:(UIScene *)scene {
++    UIView *game = [SurfaceViewController surface];
++    if (self.airHeldSwap || !game || game.window.windowScene != scene) return;
++    self.airInactiveSurface = game;
++    self.airHeldSwap = YES;
++    AirGameSceneSetInactive(true);
++    AirBridgeSceneFocus(false);
++    NSLog(@"[AirResume] game scene inactive; bridged swaps gated");
++}
++
+ - (void)sceneDidBecomeActive:(UIScene *)scene {
++    if (!self.airHeldSwap) return; // cold launch, unrelated scene or duplicate
++    UIView *game = [SurfaceViewController surface];
++    BOOL same = game && game == self.airInactiveSurface && game.window.windowScene == scene;
++    self.airHeldSwap = NO;
++    self.airInactiveSurface = nil;
++    AirGameSceneSetInactive(false); // release even on teardown/replaced surface
++    if (!same) return;
++    BOOL sdl = AirBridgeSceneFocus(true);
++    // The pinned SDL enforcement can HIDE its metal child. Apply it only when
++    // the bridge positively owns the host EGL layer; Vulkan owns its own target.
++    BOOL hostGL = ame_gl_surface_owns_layer() && !pojavIsActualVulkanPath();
++    BOOL repaired = sdl && hostGL && Amethyst_EnforceSDL3Presentation();
++    unsigned long ok = 0, fail = 0;
++    ame_egl_swap_stats(&ok, &fail);
++    NSLog(@"[AirResume] active sdl=%d hostEGL=%d viewChanged=%d EGLok=%lu EGLfail=%lu",
++          sdl, hostGL, repaired, ok, fail);
+ }
+ 
+ - (void)sceneWillResignActive:(UIScene *)scene {
++    [self airSuspendGameInScene:scene];
+ }
+ 
+ - (void)sceneWillEnterForeground:(UIScene *)scene {
++    // Still inactive. didBecomeActive is the only normal release edge.
+ }
+ 
+ - (void)sceneDidEnterBackground:(UIScene *)scene {
+-    CallbackBridge_pauseGameIfNeed();
++    [self airSuspendGameInScene:scene];
+ }
+ 
+ #pragma mark - Orientation Support (iOS 16+)
+diff --git a/Natives/egl_bridge.m b/Natives/egl_bridge.m
+index 69b14828..13ff7859 100644
+--- a/Natives/egl_bridge.m
++++ b/Natives/egl_bridge.m
+@@ -893,7 +893,22 @@ static void ame39_swapGateTick(void) {
+     }
+ }
+ 
++#include "AirSceneGate.h"
++static AirSceneGate airGameGate = AIR_SCENE_GATE_INIT;
++bool AirGameSceneInactive(void) {
++    return atomic_load(&airGameGate.inactive);
++}
++bool AirGameMaySwap(void) {
++    return !AirGameSceneInactive() || airSceneGateAllow(&airGameGate, pthread_main_np());
++}
++void AirGameSceneSetInactive(bool inactive) {
++    airSceneGateSet(&airGameGate, inactive);
++}
++
+ void pojavSwapBuffers() {
++    // Shared swap entry for SDL GL and GLFW, before viewport work, statistics,
++    // rendering callbacks or GL/OSMesa driver dispatch. Raw Vulkan bypasses it.
++    if (!AirGameMaySwap()) return;
+     // first-present 静默门：判定当前这一帧是否值得做重活。
+     ame39_swapGateTick();
+     const BOOL heavyWorkAllowed = !g_ame39_gateClosed;
+diff --git a/Natives/input_bridge_v3.m b/Natives/input_bridge_v3.m
+index 6fafcda3..a3c8ed95 100644
+--- a/Natives/input_bridge_v3.m
++++ b/Natives/input_bridge_v3.m
+@@ -152,7 +152,11 @@ static void updateBridgeShift(int key, int action, bool hardware) {
+     else atomic_fetch_and(&bridgeShiftKeys, ~bit);
+ }
+ 
+-static void *g_sdlWindow = NULL;  // The real SDL3 window pointer
++// Only compare window addresses outside of the registration call. Lifecycle
++// events carry an integer ID, so a queued notification cannot dereference a
++// native window that is being destroyed.
++static _Atomic uint32_t airSceneWindowID;
++static _Atomic(void *) g_sdlWindow = NULL;  // The real SDL3 window pointer
+ 
+ // ★ [BT-MOUSE-DIAG] 暴露 SDL 窗口指针（原 g_sdlWindow 为 static），供 SurfaceViewController
+ //   的取证日志判断“下游 SDL 通道是否就绪”。只读、无副作用。
+@@ -174,9 +178,10 @@ static void ame104_armAfkHeartbeat(void);  // Task104：AFK 心跳（前向声
+ 
+ void Amethyst_SetSDLWindow(void *window) {
+     if (g_sdlWindow != window) atomic_store(&bridgeShiftKeys, 0);
+-    g_sdlWindow = window;
+     // Re-init in case libSDL3.dylib wasn't loaded at JNI_OnLoad time
+     initSDLEventFuncs();
++    atomic_store(&airSceneWindowID, window && pSDL_GetWindowID ? pSDL_GetWindowID(window) : 0);
++    atomic_store(&g_sdlWindow, window); // publish after the ID and SDL queue functions
+     // Task 104：窗口就绪即布防 AFK 心跳（26.3 的 30fps 短 AFK 限帧根治）
+     ame104_armAfkHeartbeat();
+     NSLog(@"[InputDiag] Amethyst_SetSDLWindow: %p PushEvent=%p", window, (void*)pSDL_PushEvent);
+@@ -540,7 +545,7 @@ static void ame104_armAfkHeartbeat(void) {
+                               (int64_t)5 * NSEC_PER_SEC);
+     static unsigned long s_ame104_beats = 0;
+     dispatch_source_set_event_handler(s_ame104_timer, ^{
+-        if (!g_sdlWindow || !pSDL_PushEvent) return;
++        if (AirGameSceneInactive() || !g_sdlWindow || !pSDL_PushEvent) return;
+         pushSDLMouseWheel(0.0f, 0.0f);
+         ++s_ame104_beats;
+         if (s_ame104_beats <= 3 || s_ame104_beats % 20 == 0) {
+@@ -1845,6 +1850,41 @@ JNIEXPORT void JNICALL Java_org_lwjgl_glfw_GLFW_nglfwSetShowingWindow(JNIEnv* en
+     showingWindow = (long) window;
+ }
+ 
++// Final (not ref-counted/reused) SDL_DestroyWindow. No calls into SDL here.
++void AirBridgeForgetSDLWindow(void *window) {
++    if (window && atomic_compare_exchange_strong(&g_sdlWindow, &window, NULL)) {
++        atomic_store(&airSceneWindowID, 0);
++        atomic_store(&bridgeShiftKeys, 0);
++    }
++}
++
++// Scoped counterpart to Prisma Task 224: no synthetic ESC on menus, no
++// forced resize/warp, and no fabricated event for window ID zero.
++bool AirBridgeSceneFocus(bool active) {
++    if (!active) atomic_store(&bridgeShiftKeys, 0);
++    if (atomic_load(&g_sdlWindow)) {
++        uint32_t wid = atomic_load(&airSceneWindowID);
++        if (!wid || !pSDL_PushEvent) {
++            NSLog(@"[AirResume] SDL focus unavailable: windowID=%u", wid);
++            return true;
++        }
++        union {
++            struct { uint32_t type, reserved; uint64_t timestamp; uint32_t windowID; } window;
++            uint8_t padding[128]; // SDL 3.4.0 SDL_Event, not just SDL_WindowEvent
++        } event = {0};
++        event.window.type = active ? 0x20Eu : 0x20Fu; // WINDOW_FOCUS_GAINED / LOST
++        event.window.windowID = wid;
++        bool queued = pSDL_PushEvent(&event);
++        NSLog(@"[AirResume] SDL focus=%d windowID=%u queued=%d", active, wid, queued);
++        return true;
++    }
++    // Preserve legacy GLFW pause semantics: ESC is a toggle, not idempotent.
++    if (!active) CallbackBridge_pauseGameIfNeed();
++    else if (isInputReady && showingWindow && windowWidth > 0 && windowHeight > 0)
++        CallbackBridge_nativeSendScreenSize(windowWidth, windowHeight);
++    return false;
++}
++
+ void CallbackBridge_pauseGameIfNeed() {
+     // UIKit need not deliver key-up after moving the game to the background.
+     atomic_store(&bridgeShiftKeys, 0);
+diff --git a/Natives/sdl3_hook.m b/Natives/sdl3_hook.m
+index e3fc1d5f..ec5e343e 100644
+--- a/Natives/sdl3_hook.m
++++ b/Natives/sdl3_hook.m
+@@ -1166,7 +1166,7 @@ typedef int (*ame_fn_SDL_PeepEvents)(void *events, int numevents, int action,
+                                      uint32_t minType, uint32_t maxType);
+ typedef bool (*ame_fn_SDL_WaitEventTimeoutNS)(void *event, int64_t timeoutNS);
+ // Task 50 移植：窗口 flags 查询（用于剥离 MINIMIZED 位）
+-typedef unsigned int (*ame_fn_SDL_GetWindowFlags)(void *window);
++typedef uint64_t (*ame_fn_SDL_GetWindowFlags)(void *window);
+ // Air Task 32 移植：SDL_ShowWindow（黑屏根治的触发点）
+ typedef bool (*ame_fn_SDL_ShowWindow)(void *window);
+ 
+@@ -1244,19 +1244,11 @@ static void ame_noteDroppedMinimized(void) {
+ 
+ /// 对 MC 撒一个无害的谎：窗口永不 minimized。
+ /// 真正的后台切换由 SDL_APP_WILL_ENTER_BACKGROUND 等事件表达，语义完整。
+-static unsigned int ame_SDL_GetWindowFlags(void *window) {
+-    unsigned int f = ame_real_GetWindowFlags ? ame_real_GetWindowFlags(window) : 0;
+-    // Amethyst Task 110（对齐 Air Gsjsjz）：
+-    // 0x200 = SDL_WINDOW_INPUT_FOCUS 置 1；0x40 = MINIMIZED、0x4 = HIDDEN 剥离。
+-    // 根因：dynamic_fps 3.11.10（26.3 整合包自带）的 WindowObserver 构造函数直接查
+-    // SDL_GetWindowFlags & SDL_WINDOW_INPUT_FOCUS，不走 vanilla 的 Window.focused。
+-    // 我们的嵌入模式里隐藏的 SDL UIWindow 既无输入焦点（0x200=0）、也无鼠标焦点、
+-    // 还被标记 HIDDEN，于是模组判定窗口未聚焦进入限帧档（观测到的 30fps）。
+-    // Task 50 只剥离了 MINIMIZED，焦点位是漏网之鱼。
+-    // 安全性：vanilla 唯一的 flag 消费点是 Window.isFullscreen（& 1 FULLSCREEN），
+-    // 不受影响；renderpearl 依赖的 MINIMIZED 剥离保留。iOS 在后台会冻结 App，
+-    // 所以"前台恒有焦点"这个无害的谎言始终成立。
+-    return (f | 0x200u) & ~AME_SDL_WINDOW_MINIMIZED & ~0x4u;
++static uint64_t ame_SDL_GetWindowFlags(void *window) {
++    // SDL_WindowFlags is Uint64, including on iOS. Preserve all unrelated bits.
++    uint64_t flags = ame_real_GetWindowFlags ? ame_real_GetWindowFlags(window) : 0;
++    flags &= ~UINT64_C(0x44); // Hidden/minimized SDL utility window is not the game surface.
++    return AirGameSceneInactive() ? flags & ~UINT64_C(0x200) : flags | UINT64_C(0x200);
+ }
+ 
+ /// Air Task 32 移植：嵌入后绝不让 SDL 自己的 UIWindow 保持可见。
+@@ -2242,6 +2234,7 @@ static void ame_SDL_DestroyWindow(void *window) {
+         // 窗口已销毁，事件解析回落缓存必须一并失效，否则会返回悬垂指针
+         ame_sdlLastEventWindow = NULL;
+     }
++    AirBridgeForgetSDLWindow(window);
+     if (ame_real_DestroyWindow) ame_real_DestroyWindow(window);
+ }
+ 
+@@ -2657,6 +2650,7 @@ static bool ame_SDL_GL_MakeCurrent(void *window, void *context) {
+ }
+ 
+ static bool ame_SDL_GL_SwapWindow(void *window) {
++    if (!AirGameMaySwap()) return true; // main-thread swap while inactive: skip GL probes too
+     // ★ [SHADER-CAP] 每帧安全点：首次探测 GL 能力（幂等；此时上下文必然 current）。
+     //   探测只读，不改行为；无上下文时模块会自行跳过并在下一帧重试。日志前缀 [SHADER-CAP]。
+     ame_shaderCapEnsureSetup();
+diff --git a/Natives/utils.h b/Natives/utils.h
+index bf019d4a..3f072400 100644
+--- a/Natives/utils.h
++++ b/Natives/utils.h
+@@ -485,6 +485,11 @@ void CallbackBridge_nativeSendScreenSize(int width, int height);
+ void CallbackBridge_nativeSendScroll(CGFloat xoffset, CGFloat yoffset);
+ void CallbackBridge_sendKeycode(int keycode, jchar keychar, int scancode, int modifiers, BOOL isDown);
+ void CallbackBridge_pauseGameIfNeed();
++bool AirGameSceneInactive(void);
++bool AirGameMaySwap(void);
++void AirGameSceneSetInactive(bool inactive);
++bool AirBridgeSceneFocus(bool active);
++void AirBridgeForgetSDLWindow(void *window);
+ // issue #27 修复（参照 FCL commit 08c0716）：物理键盘 modifier 同步
+ // 显式同步 MC 1.21.9+ 内部的 InputConstants modifier 缓存。
+ // 由 KeyboardInput.m 在物理键盘按下/释放事件中调用。

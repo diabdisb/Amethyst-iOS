@@ -1,0 +1,59 @@
+"""Install startup checks in the *pinned* iOS launcher's actual game entry."""
+import shutil
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1]) / "Natives"
+path = src / "JavaLauncher.m"
+text = path.read_text()
+
+def before(anchor, code):
+    global text
+    if text.count(anchor) != 1:
+        raise SystemExit("Expected one Java launcher anchor: " + anchor)
+    text = text.replace(anchor, code + "\n" + anchor)
+
+# When upgrading the v8 recipe remove the old (JNA-nested) agent insertion.
+if "NSString *menuGuard =" in text:
+    raise SystemExit("Remove the old v8 desktop-menu agent hook from the workflow first")
+before('#import "JavaLauncher.h"', '#include "AirJvmPreflight.h"')
+before('    PUSH_MARGV_FORMAT(@"-javaagent:%@/patchjna_agent.jar=", librariesPath);', '''    // The JNA ABI and the Cocoa menu capability are unrelated. Don't match
+    // Fabric profile names: transform only the actual matching game class.
+    if (!launchJar) {
+        NSString *release = [javaHome stringByAppendingPathComponent:@"release"];
+        int feature = AirRuntimeFeature(release.fileSystemRepresentation);
+        if (feature >= 25) {
+            NSString *guard = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"air-desktop-menu-guard.jar"];
+            PUSH_MARGV_FORMAT(@"-javaagent:%@=ios", guard);
+            NSLog(@"[Air iOS] Enabled desktop menu guard for Java %d", feature);
+        } else if (minVersion >= 25) {
+            UIKit_returnToSplitView();
+            showDialog(localize(@"Error", nil), @"This profile requires Java 25 or later. Check the selected runtime and its release file.");
+            return 1;
+        }
+    }''')
+before('    init_loadCustomJvmFlags(&margc, (const char **)margv);', '    int firstManualJvmArg = margc + 1;')
+before('    NSLog(@"[Init] Found JLI lib");', '    int lastManualJvmArg = margc;')
+before('    ame99_installAppKitMenuStubs();','''    // Validate before gJvmUsedInProcess is set, without editing Preferences.
+    for (int i = 1; i <= lastManualJvmArg; ++i) {
+        char pathBuf[PATH_MAX];
+        if (!AirMissingAgent(margv[i], pathBuf, sizeof(pathBuf))) continue;
+        NSString *path = pathBuf[0] ? [NSString stringWithUTF8String:pathBuf] : nil;
+        NSString *name = path.lastPathComponent ?: @"(empty or invalid path)";
+        NSString *hint = i >= firstManualJvmArg
+            ? @"Remove or correct its -javaagent: entry in the profile or global custom JVM arguments."
+            : @"Check the installed launcher and this profile's required agent files.";
+        NSString *message = [NSString stringWithFormat:@"Java could not read the agent JAR %@. %@", name, hint];
+        NSLog(@"[Air iOS] %@", message);
+        UIKit_returnToSplitView();
+        showDialog(localize(@"Error", nil), message);
+        return 1;
+    }
+''')
+# Upstream logs the entire user-supplied argument (possibly private options).
+old = 'NSLog(@"[JavaLauncher] Added custom JVM flag: %s", argv[*argc]);'
+if text.count(old) != 1: raise SystemExit("custom flag log anchor changed")
+text = text.replace(old, '''if ([flagStr hasPrefix:@"-javaagent:"]) NSLog(@"[JavaLauncher] Added custom Java agent");
+        else ''' + old)
+shutil.copyfile(Path(__file__).with_name("AirJvmPreflight.h"), src / "AirJvmPreflight.h")
+path.write_text(text)

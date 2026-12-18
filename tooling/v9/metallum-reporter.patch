@@ -1,0 +1,16 @@
+--- a/Natives/JavaLauncher.m
++++ b/Natives/JavaLauncher.m
+@@ -2117,6 +2117,13 @@
+         NSInteger metallumMcMajor = ame98_mcMajorFromVersionId(metallumMcVersionId);
+         if (metallumMcMajor >= 26) {
+             PUSH_MARGV_FORMAT(@"-javaagent:%@/metallum_agent.jar=", librariesPath);
++            // The optional capability reporter polls game classes on a background
++            // thread. During Fabric/Mixin bootstrap it can contend with the loader.
++            // Keep the agent and real renderer; preserve explicit env/profile opt-ins.
++            const char *shaderCapEnv = getenv("AMETHYST_SHADER_CAP");
++            if (!shaderCapEnv || !*shaderCapEnv) {
++                PUSH_MARGV_LITERAL("-Dmetallum.shadercap=0");
++            }
+             // 把实例的 MC 版本 id 传给 agent（按版本选 metallum 类映射）
+             if (metallumMcVersionId.length > 0) {
+                 PUSH_MARGV_FORMAT(@"-Dmetallum.mc.version=%@", metallumMcVersionId);

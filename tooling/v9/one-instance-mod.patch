@@ -1,0 +1,787 @@
+diff --git a/Natives/AirModUpdateFiles.h b/Natives/AirModUpdateFiles.h
+new file mode 100644
+index 00000000..19b9afd2
+--- /dev/null
++++ b/Natives/AirModUpdateFiles.h
+@@ -0,0 +1,31 @@
++#pragma once
++#import <Foundation/Foundation.h>
++#import <CommonCrypto/CommonDigest.h>
++#import "AirModUpdateSwap.h"
++
++static inline NSString *airBytesHex(const unsigned char *b, size_t n) {
++    char out[CC_SHA512_DIGEST_LENGTH * 2 + 1]; const char *digits = "0123456789abcdef";
++    for (size_t i=0; i<n; i++) { out[2*i]=digits[b[i]>>4]; out[2*i+1]=digits[b[i]&15]; }
++    out[2*n]=0; return [NSString stringWithUTF8String:out];
++}
++static inline NSString *airUndoPrefix(NSString *leaf, NSString *current) {
++    NSData *name = [leaf dataUsingEncoding:NSUTF8StringEncoding]; unsigned char h[CC_SHA1_DIGEST_LENGTH];
++    CC_SHA1(name.bytes, (CC_LONG)name.length, h);
++    return [NSString stringWithFormat:@".air-undo-%@-%@-",airBytesHex(h,sizeof(h)),current];
++}
++static inline NSDictionary *airHashAt(int dir, NSString *name, struct stat *info) {
++    if (!airJarLeaf(name.fileSystemRepresentation)) return nil;
++    int fd = openat(dir,name.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
++    if (fd < 0) return nil;
++    if (fstat(fd,info) || !S_ISREG(info->st_mode) || info->st_size <= 0) { close(fd); return nil; }
++    CC_SHA1_CTX c; CC_SHA512_CTX d; CC_SHA1_Init(&c); CC_SHA512_Init(&d);
++    unsigned char buf[64*1024], h[CC_SHA1_DIGEST_LENGTH], h2[CC_SHA512_DIGEST_LENGTH]; ssize_t n;
++    do {
++        n=read(fd,buf,sizeof(buf));
++        if (n>0) { CC_SHA1_Update(&c,buf,(CC_LONG)n); CC_SHA512_Update(&d,buf,(CC_LONG)n); }
++    } while (n>0 || (n<0 && errno==EINTR));
++    close(fd);
++    if (n<0 || !airSameFile(dir,name.fileSystemRepresentation,info)) return nil;
++    CC_SHA1_Final(h,&c); CC_SHA512_Final(h2,&d);
++    return @{@"sha1":airBytesHex(h,sizeof(h)), @"sha512":airBytesHex(h2,sizeof(h2))};
++}
+diff --git a/Natives/AirModUpdatePlan.h b/Natives/AirModUpdatePlan.h
+new file mode 100644
+index 00000000..ac573a90
+--- /dev/null
++++ b/Natives/AirModUpdatePlan.h
+@@ -0,0 +1,90 @@
++// Pure Modrinth selection for the explicitly selected row. No filename or version guesses.
++#pragma once
++#import <Foundation/Foundation.h>
++
++static inline NSString *airText(id value) {
++    return [value isKindOfClass:NSString.class] ? value : nil;
++}
++static inline NSDictionary *airDict(id value) {
++    return [value isKindOfClass:NSDictionary.class] ? value : nil;
++}
++static inline NSArray *airList(id value) {
++    return [value isKindOfClass:NSArray.class] ? value : nil;
++}
++static inline BOOL airHex(id value, NSUInteger n) {
++    return airText(value).length == n && [value rangeOfCharacterFromSet:
++        [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet]].location == NSNotFound;
++}
++static inline BOOL airId(id value) {
++    return airText(value).length && [value rangeOfCharacterFromSet:
++        [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"] invertedSet]].location == NSNotFound;
++}
++static inline NSDate *airReleaseDate(id value) {
++    if (!airText(value).length) return nil;
++    NSISO8601DateFormatter *f = [NSISO8601DateFormatter new];
++    f.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
++    NSDate *d = [f dateFromString:value];
++    if (d) return d;
++    f.formatOptions = NSISO8601DateFormatWithInternetDateTime;
++    return [f dateFromString:value];
++}
++// A single JAR or a unique primary JAR only; never install a secondary variant by guesswork.
++static inline NSDictionary *airJarFile(NSDictionary *v) {
++    NSArray *files = airList(v[@"files"]);
++    NSDictionary *chosen = nil;
++    for (id obj in files) {
++        NSDictionary *f = airDict(obj);
++        if (!f || (!([f[@"primary"] isEqual:@YES]) && files.count != 1)) continue;
++        if (chosen || ![airText(f[@"filename"]).lowercaseString hasSuffix:@".jar"]) return nil;
++        chosen = f;
++    }
++    return chosen;
++}
++// Modrinth may reorder dependency records when publishing. Equality must include
++// every field and the number of copies, but JSON array order has no semantics.
++static inline BOOL airSameDependencies(NSArray *a, NSArray *b) {
++    if (!a || !b || a.count != b.count) return NO;
++    NSCountedSet *left=[[NSCountedSet alloc] initWithArray:a], *right=[[NSCountedSet alloc] initWithArray:b];
++    for (id record in left) {
++        if (!airDict(record) || [left countForObject:record] != [right countForObject:record]) return NO;
++    }
++    return YES;
++}
++static inline NSDictionary *airModCandidate(NSDictionary *current, NSArray *all, NSString *sha,
++                                            NSString *mc, NSString *loader, NSString **why) {
++    NSDictionary *old = airJarFile(current);
++    NSDate *date = airReleaseDate(current[@"date_published"]);
++    if (!all || !airId(current[@"id"]) || !airId(current[@"project_id"]) || !date ||
++        !airText(current[@"version_number"]).length || ![airDict(old[@"hashes"])[@"sha1"] isEqual:sha]) {
++        *why = @"Couldn’t identify this exact file on Modrinth."; return nil;
++    }
++    NSDictionary *target = nil;
++    NSDate *latest = date;
++    BOOL tie = NO;
++    for (id obj in all) {
++        NSDictionary *v = airDict(obj);
++        if (![v[@"project_id"] isEqual:current[@"project_id"]] ||
++            ![v[@"version_type"] isEqual:@"release"] ||
++            ![airList(v[@"game_versions"]) containsObject:mc] ||
++            ![airList(v[@"loaders"]) containsObject:loader] || !airId(v[@"id"]) ||
++            [v[@"id"] isEqual:current[@"id"]]) continue;
++        NSDate *d = airReleaseDate(v[@"date_published"]);
++        if (!d || [d compare:date] != NSOrderedDescending) continue;
++        if ([d compare:latest] == NSOrderedDescending) { latest = d; target = v; tie = NO; }
++        else if ([d isEqual:latest] && ![v[@"id"] isEqual:target[@"id"]]) tie = YES;
++    }
++    if (!target) { *why = @"No newer stable release for this pack’s exact Minecraft version and loader."; return nil; }
++    if (tie) { *why = @"Multiple releases match equally. No file was changed."; return nil; }
++    NSArray *a = airList(current[@"dependencies"]), *b = airList(target[@"dependencies"]);
++    if (!airSameDependencies(a,b)) {
++        *why = @"The dependency declarations differ or are missing. No mods were changed."; return nil;
++    }
++    NSDictionary *file = airJarFile(target), *hash = airDict(file[@"hashes"]);
++    NSURL *url = [NSURL URLWithString:airText(file[@"url"]) ?: @""];
++    if (!airText(target[@"version_number"]).length || !airHex(hash[@"sha1"],40) ||
++        !airHex(hash[@"sha512"],128) || [hash[@"sha1"] isEqual:sha] ||
++        ![url.scheme isEqual:@"https"] || ![url.host.lowercaseString isEqual:@"cdn.modrinth.com"]) {
++        *why = @"No unambiguous verified Modrinth JAR for this release."; return nil;
++    }
++    return target;
++}
+diff --git a/Natives/AirModUpdateSwap.h b/Natives/AirModUpdateSwap.h
+new file mode 100644
+index 00000000..9ee19b8d
+--- /dev/null
++++ b/Natives/AirModUpdateSwap.h
+@@ -0,0 +1,50 @@
++// Descriptor-relative, one-file transaction. Both data files must have already
++// been hashed using O_NOFOLLOW; snapshots must still identify the same bytes.
++// Keep rows at the original path (including .disabled); never delete another JAR.
++#pragma once
++#include <sys/stat.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <string.h>
++#include <stdio.h>
++#include <errno.h>
++
++static inline int airJarLeaf(const char *name) {
++    return name && *name && strcmp(name, ".") && strcmp(name, "..") && !strchr(name, '/');
++}
++
++static inline int airSameFile(int dir, const char *leaf, const struct stat *before) {
++    struct stat s;
++    if (!before || !airJarLeaf(leaf) || fstatat(dir, leaf, &s, AT_SYMLINK_NOFOLLOW)) return 0;
++#ifdef __APPLE__
++    int nsecMatch = (s.st_mtimespec.tv_nsec == before->st_mtimespec.tv_nsec);
++#else
++    int nsecMatch = (s.st_mtim.tv_nsec == before->st_mtim.tv_nsec);
++#endif
++    return S_ISREG(s.st_mode) && s.st_size > 0 && s.st_dev == before->st_dev &&
++        s.st_ino == before->st_ino && s.st_size == before->st_size &&
++        s.st_mtime == before->st_mtime && nsecMatch;
++}
++
++// Backup and staging names are generated internally; no remote filename passed.
++// On failed promotion the live mod remains untouched.
++static inline int airReplaceOneJar(int dir, const char *live, const char *stage,
++                                  const char *backup, const struct stat *old,
++                                  const struct stat *fresh) {
++    if (!airJarLeaf(live) || !airJarLeaf(stage) || !airJarLeaf(backup) ||
++        !strcmp(stage, live) || !strcmp(backup, live) || !strcmp(backup, stage) ||
++        !airSameFile(dir, live, old) || !airSameFile(dir, stage, fresh)) return -1;
++    if (linkat(dir, live, dir, backup, 0) != 0) return -1;
++    if (!airSameFile(dir, backup, old) || !airSameFile(dir, live, old) ||
++        !airSameFile(dir, stage, fresh) || renameat(dir, stage, dir, live) != 0) {
++        unlinkat(dir, backup, 0);
++        return -1;
++    }
++    return 0;
++}
++static inline int airRestoreOneJar(int dir, const char *live, const char *backup,
++                                  const struct stat *old, const struct stat *restore) {
++    if (!airJarLeaf(live) || !airJarLeaf(backup) || !strcmp(live,backup) ||
++        !airSameFile(dir,live,old) || !airSameFile(dir,backup,restore)) return -1;
++    return renameat(dir,backup,dir,live);
++}
+diff --git a/Natives/ModService.m b/Natives/ModService.m
+index b0729462..cb03ebb5 100644
+--- a/Natives/ModService.m
++++ b/Natives/ModService.m
+@@ -244,6 +244,9 @@
+         }
+     }
+ 
++    // Never substitute global mods for a named instance with a missing directory.
++    if (resolvedGameDir.length || (profileName.length && ![profileName isEqualToString:@"default"])) return nil;
++
+     // 回退到 POJAV_GAME_DIR/mods
+     const char *gameDirC = getenv("POJAV_GAME_DIR");
+     if (gameDirC) {
+@@ -269,7 +272,7 @@
+         modsPath = [resolvedGameDir stringByAppendingPathComponent:@"mods"];
+     }
+ 
+-    if (!modsPath) {
++    if (!modsPath && (!profileName.length || [profileName isEqualToString:@"default"])) {
+         const char *gameDirC = getenv("POJAV_GAME_DIR");
+         if (gameDirC) {
+             NSString *gameDir = [NSString stringWithUTF8String:gameDirC];
+diff --git a/Natives/ModsManagerViewController.m b/Natives/ModsManagerViewController.m
+index 9ecdaeb9..18799277 100644
+--- a/Natives/ModsManagerViewController.m
++++ b/Natives/ModsManagerViewController.m
+@@ -10,6 +10,11 @@
+ #import "ModsManagerViewController.h"
+ #import "ModTableViewCell.h"
+ #import "ModService.h"
++#import "ModpackImportService.h"
++#import "installer/modpack/ModrinthAPI.h"
++#import "AirPackRequirements.h"
++#import "AirModUpdatePlan.h"
++#import "AirModUpdateFiles.h"
+ #import "ModItem.h"
+ #import "ModUpdateService.h"
+ #import "ModVersion.h"
+@@ -155,6 +160,7 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+     self.searchBar.delegate = self;
+     self.searchBar.placeholder = localize(@"resman.mods.search_placeholder", nil);
+ 
++    if (!self.profileName.length) self.profileName = @"default";
+     [self setupNavigationButtons];
+     [self setupChipsRow];
+     [self setupTableViewExtras];
+@@ -566,6 +572,176 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+     }
+ }
+ 
++// Named instances only. Bind to the durable import record and game directory;
++// never use selectedProfile, the first matching display name, or the shared mods folder.
++- (NSDictionary *)airPackForMod:(NSString *)path {
++    NSString *name = [self.profileName copy];
++    NSDictionary *prof = name.length ? PLProfiles.current.profiles[name] : nil;
++    const char *baseC = getenv("POJAV_GAME_DIR");
++    if (!prof || !baseC) return nil;
++    NSString *base = [[NSString stringWithUTF8String:baseC] stringByResolvingSymlinksInPath];
++    NSDictionary *hit = nil;
++    for (id object in [[ModpackImportService new] getImportedModpacks]) {
++        NSDictionary *pack = airDict(object);
++        if (![pack[@"gameDirRelative"] isEqual:prof[@"gameDir"]]) continue;
++        if (![pack[@"profileName"] isEqual:name]) return nil;
++        if (hit) return nil;
++        hit = pack;
++    }
++    NSString *packId=airText(hit[@"id"]), *rel=airText(hit[@"gameDirRelative"]);
++    if (!packId.length || ![packId isEqual:packId.lastPathComponent] || [packId hasPrefix:@"."]
++        || ![rel isEqual:[@"./custom_gamedir/" stringByAppendingString:packId]]) return nil;
++    NSString *game = [[base stringByAppendingPathComponent:@"custom_gamedir"] stringByAppendingPathComponent:packId];
++    NSString *root = [game stringByAppendingPathComponent:@"mods"];
++    if (![root.stringByResolvingSymlinksInPath isEqual:root] ||
++        ![path.stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath isEqual:root]) return nil;
++    // Two profiles sharing this directory would make an "instance only" edit false.
++    NSDictionary *profiles = PLProfiles.current.profiles;
++    for (NSString *key in profiles) {
++        if (![key isEqual:name] && [[amePCLVersionGameDirAbsolute(profiles[key], nil) stringByResolvingSymlinksInPath] isEqual:game]) return nil;
++    }
++    NSString *loader = airText(hit[@"loader"]).lowercaseString, *mc = airText(hit[@"minecraftVersion"]);
++    if (![@[@"modrinth",@"curseforge",@"mmc",@"mcbbs"] containsObject:hit[@"format"] ?: @""] ||
++        ![@[@"fabric",@"quilt",@"forge",@"neoforge"] containsObject:loader ?: @""] ||
++        !AirPackVersionToken(mc)) return nil;
++    NSString *selected = airText(prof[@"lastVersionId"]);
++    if (!AirPackVersionToken(selected)) return nil;
++    if ([hit[@"format"] isEqual:@"modrinth"] && [@[@"fabric",@"quilt"] containsObject:loader]) {
++        NSString *release = airText(hit[@"loaderVersion"]);
++        if (!AirPackVersionToken(release)) return nil;
++        NSString *descriptor=[NSString stringWithFormat:@"%s/versions/%@/%@.json",baseC,selected,selected];
++        NSDictionary *child=airDict(parseJSONFromFile(descriptor));
++        if (![child[@"id"] isEqual:selected] || !AirPackMetaProfileMatches(child,hit[@"loader"],release,mc)) return nil;
++    } else if (![selected isEqual:hit[@"versionId"]]) return nil;
++    return @{@"root":root, @"name":name, @"mc":mc, @"loader":loader, @"version":prof[@"lastVersionId"], @"id":packId};
++}
++
++- (void)airFinishOne:(NSString *)message {
++    [self exitUpdateBusy];
++    self.tableView.userInteractionEnabled = YES;
++    [self loadMods];
++    if (self.view.window) [self showDialogWithTitle:@"Instance mods" message:message];
++}
++
++// Leading swipe leaves the existing trailing Delete action separate.
++- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
++    if (self.selectModeEnabled || self.isUpdateBusy || !self.profileName.length || indexPath.row >= self.filteredLocalMods.count) return nil;
++    NSString *path = [self.filteredLocalMods[indexPath.row].filePath copy];
++    NSDictionary *pack = [self airPackForMod:path];
++    if (!pack) return nil;
++    UIContextualAction *(^action)(NSString *, BOOL) = ^UIContextualAction *(NSString *title, BOOL undo) {
++        return [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:title
++            handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
++                done(YES);
++                if (!self.isUpdateBusy && [[self airPackForMod:path] isEqual:pack])
++                    [self airInspectOne:path pack:pack restore:undo];
++            }];
++    };
++    UIContextualAction *update = action(@"Update", NO);
++    update.backgroundColor = UIColor.systemBlueColor;
++    UISwipeActionsConfiguration *cfg = [UISwipeActionsConfiguration configurationWithActions:@[update, action(@"Undo update", YES)]];
++    cfg.performsFirstActionWithFullSwipe = NO;
++    return cfg;
++}
++
++- (void)airInspectOne:(NSString *)path pack:(NSDictionary *)pack restore:(BOOL)restore {
++    [self enterUpdateBusyWithText:restore ? @"Checking backup…" : @"Checking Modrinth…"];
++    self.tableView.userInteractionEnabled = NO;
++    NSString *root=pack[@"root"], *leaf=path.lastPathComponent;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
++        int dir=open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
++        struct stat st; NSString *sha=airHashAt(dir,leaf,&st)[@"sha1"];
++        if (dir>=0) close(dir);
++        NSString *why=nil, *previous=nil; NSDictionary *target=nil, *current=nil;
++        if (!sha) why=@"The selected JAR changed or is unavailable.";
++        else if (restore) {
++            NSString *prefix=airUndoPrefix(leaf,sha);
++            for (NSString *entry in [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil]) {
++                if (![entry hasPrefix:prefix] || !airHex([entry substringFromIndex:prefix.length],40)) continue;
++                if (previous) { previous=nil; break; }
++                previous=entry;
++            }
++            if (!previous) why=@"No unique backup matches the installed file.";
++        } else {
++            ModrinthAPI *api = [ModrinthAPI sharedInstance];
++            current=airDict([api getEndpoint:[@"version_file/" stringByAppendingString:sha] params:@{@"algorithm":@"sha1"}]);
++            NSArray *versions=nil;
++            if (airId(current[@"project_id"])) {
++                // Both values validated by airPackForMod; Modrinth expects JSON arrays in query parameters.
++                NSDictionary *filter=@{@"game_versions":[NSString stringWithFormat:@"[\"%@\"]",pack[@"mc"]],
++                                       @"loaders":[NSString stringWithFormat:@"[\"%@\"]",pack[@"loader"]]};
++                versions=airList([api getEndpoint:[NSString stringWithFormat:@"project/%@/version",current[@"project_id"]] params:filter]);
++            }
++            if (!versions) why=@"Couldn’t verify this JAR and its releases on Modrinth.";
++            else target=airModCandidate(current, versions, sha, pack[@"mc"], pack[@"loader"], &why);
++        }
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if (!self.view.window || ![[self airPackForMod:path] isEqual:pack]) { [self airFinishOne:@"The selected instance changed. Nothing was updated."]; return; }
++            if (why) { [self airFinishOne:why]; return; }
++            NSString *msg = restore ?
++                [NSString stringWithFormat:@"Restore the previous contents of %@ in %@? No other JAR will change.",leaf,pack[@"name"]] :
++                [NSString stringWithFormat:@"%@ • %@ / %@\n%@\n%@ → %@\nOnly this JAR changes. The pack may require its pinned version. Undo is available here.",
++                 pack[@"name"],pack[@"mc"],pack[@"loader"],leaf,current[@"version_number"],target[@"version_number"]];
++            NSString *verb = restore ? @"Restore" : @"Update";
++            UIAlertController *sheet=[UIAlertController alertControllerWithTitle:verb message:msg preferredStyle:UIAlertControllerStyleAlert];
++            [sheet addAction:[UIAlertAction actionWithTitle:localize(@"resman.common.cancel",nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){
++                [self exitUpdateBusy]; self.tableView.userInteractionEnabled=YES;
++            }]];
++            [sheet addAction:[UIAlertAction actionWithTitle:verb style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
++                [self airApplyOne:path pack:pack expected:sha file:airJarFile(target) previous:previous];
++            }]];
++            [self presentViewController:sheet animated:YES completion:nil];
++        });
++    });
++}
++
++- (void)airApplyOne:(NSString *)path pack:(NSDictionary *)pack expected:(NSString *)sha file:(NSDictionary *)file previous:(NSString *)previous {
++    if (![[self airPackForMod:path] isEqual:pack]) { [self airFinishOne:@"The instance changed. No files updated."]; return; }
++    NSString *root=pack[@"root"], *leaf=path.lastPathComponent;
++    NSString *token=NSUUID.UUID.UUIDString;
++    NSString *tempPath=[NSTemporaryDirectory() stringByAppendingPathComponent:[@"air-mod-" stringByAppendingString:token]];
++    NSDictionary *hashes=airDict(file[@"hashes"]);
++    [self setUpdateBusyTextOnly:previous ? @"Restoring…" : @"Downloading and verifying…"];
++    void (^commit)(BOOL)=^(BOOL transferOK) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            BOOL valid=transferOK && self.view.window && [[self airPackForMod:path] isEqual:pack];
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
++                int dir = valid ? open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW) : -1;
++                struct stat old,fresh; BOOL ok=NO;
++                if (dir>=0 && [airHashAt(dir,leaf,&old)[@"sha1"] isEqual:sha]) {
++                    if (previous) {
++                        NSString *back=airHashAt(dir,previous,&fresh)[@"sha1"];
++                        if (back && [previous isEqual:[airUndoPrefix(leaf,sha) stringByAppendingString:back]])
++                            ok=airRestoreOneJar(dir,leaf.fileSystemRepresentation,previous.fileSystemRepresentation,&old,&fresh)==0;
++                    } else {
++                        NSString *stage=[@".air-stage-" stringByAppendingString:token];
++                        // Link only a completed download from our app-private temp directory.
++                        if (linkat(AT_FDCWD,tempPath.fileSystemRepresentation,dir,stage.fileSystemRepresentation,0)==0) {
++                            NSDictionary *actual=airHashAt(dir,stage,&fresh);
++                            NSString *backup=[airUndoPrefix(leaf,hashes[@"sha1"]) stringByAppendingString:sha];
++                            if ([actual[@"sha1"] isEqual:hashes[@"sha1"]] && [actual[@"sha512"] isEqual:hashes[@"sha512"]])
++                                ok=airReplaceOneJar(dir,leaf.fileSystemRepresentation,stage.fileSystemRepresentation,
++                                                    backup.fileSystemRepresentation,&old,&fresh)==0;
++                            unlinkat(dir,stage.fileSystemRepresentation,0);
++                        }
++                    }
++                }
++                if(dir>=0) close(dir);
++                if(!previous) [NSFileManager.defaultManager removeItemAtPath:tempPath error:nil];
++                dispatch_async(dispatch_get_main_queue(), ^{ [self airFinishOne:ok ?
++                    (previous ? @"Previous JAR restored." : @"Updated this JAR. Swipe right on it to undo.") :
++                    @"Update not applied. The download, instance, file or backup couldn’t be verified."]; });
++            });
++        });
++    };
++    if (previous) { commit(YES); return; }
++    PLDownloadRequest *req=[PLDownloadRequest new];
++    req.expectedSHA1=hashes[@"sha1"]; req.allowZipFallbackCheck=NO; req.destinationPath=tempPath;
++    req.candidateURLs=@[[NSURL URLWithString:file[@"url"]]];
++    req.taskIdentifier=[@"air-mod-" stringByAppendingString:token];
++    [[PLDownloadClient sharedClient] startRequest:req progress:nil speed:nil completion:^(BOOL ok,NSError *error){commit(ok);}];
++}
++
+ - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+     // 选择模式下禁用滑动删除，避免误操作
+     if (self.selectModeEnabled) return nil;
+@@ -754,7 +930,7 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+ 
+ - (void)importModTapped {
+     NSError *dirError = nil;
+-    NSString *modsDir = [[ModService sharedService] ensureModsFolderForProfile:nil error:&dirError];
++    NSString *modsDir = [[ModService sharedService] ensureModsFolderForProfile:self.profileName ?: @"default" error:&dirError];
+     if (!modsDir) {
+         [self showDialogWithTitle:localize(@"resman.common.cannot_import", nil) message:dirError.localizedDescription ?: localize(@"resman.mods.dir_not_found", nil)];
+         return;
+@@ -772,7 +948,7 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+     if (urls.count == 0) return;
+ 
+     NSError *dirError = nil;
+-    NSString *modsDir = [[ModService sharedService] ensureModsFolderForProfile:nil error:&dirError];
++    NSString *modsDir = [[ModService sharedService] ensureModsFolderForProfile:self.profileName ?: @"default" error:&dirError];
+     if (!modsDir) {
+         [self showDialogWithTitle:localize(@"resman.common.import_failed", nil) message:dirError.localizedDescription ?: localize(@"resman.mods.dir_not_found", nil)];
+         return;
+@@ -878,13 +1054,20 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+ /// 4) 可更新 > 0 → 确认弹窗；否则提示"所有 Mod 均为最新版本"
+ - (void)checkForUpdates {
+     if (self.isUpdateBusy) return; // 防重复触发
++    for (NSDictionary *pack in [[ModpackImportService new] getImportedModpacks]) {
++        if ([airDict(pack)[@"profileName"] isEqual:self.profileName]) {
++            [self showDialogWithTitle:@"Instance mod updates"
++                             message:@"Swipe right on one mod for Update or Undo update. Only a verified file in this pack’s own mods folder can change."];
++            return;
++        }
++    }
+     if (self.localMods.count == 0) {
+         [self showDialogWithTitle:localize(@"resman.common.notice", nil) message:localize(@"resman.mods.no_local_for_update", nil)];
+         return;
+     }
+ 
+     // 从当前 profile 的 lastVersionId 解析 gameVersion 和 loader
+-    NSString *lastVersionId = PLProfiles.current.selectedProfile[@"lastVersionId"];
++    NSString *lastVersionId = PLProfiles.current.profiles[self.profileName ?: @"default"][@"lastVersionId"];
+     if (lastVersionId.length == 0) {
+         [self showDialogWithTitle:localize(@"resman.common.notice", nil) message:localize(@"resman.mods.no_version_info", nil)];
+         return;
+diff --git a/tests/air_one_mod_plan.m b/tests/air_one_mod_plan.m
+new file mode 100644
+index 00000000..61775831
+--- /dev/null
++++ b/tests/air_one_mod_plan.m
+@@ -0,0 +1,43 @@
++// macOS: clang -fobjc-arc -framework Foundation -I Natives tests/air_one_mod_plan.m -o <temp>/check
++#import "AirModUpdatePlan.h"
++#include <assert.h>
++#include <stdio.h>
++int main(void) { @autoreleasepool {
++    NSString *h=[@"" stringByPaddingToLength:40 withString:@"1" startingAtIndex:0];
++    NSString *n=[@"" stringByPaddingToLength:40 withString:@"2" startingAtIndex:0];
++    NSString *wide=[@"" stringByPaddingToLength:128 withString:@"e" startingAtIndex:0];
++    NSDictionary *dep=@{@"dependency_type":@"required", @"project_id":@"fabricAPI"};
++    NSDictionary *(^file)(NSString *)=^NSDictionary *(NSString *hash) {
++        return @{@"filename":@"opaque.jar", @"primary":@YES, @"hashes":@{@"sha1":hash,@"sha512":wide},
++                 @"url":@"https://cdn.modrinth.com/data/demo/opaque.jar"}; };
++    NSDictionary *old=@{@"version_number":@"a",@"date_published":@"2026-01-01T10:00:00Z",
++        @"id":@"old", @"project_id":@"A", @"dependencies":@[dep], @"files":@[file(h)]};
++    NSDictionary *v=@{@"version_number":@"b", @"date_published":@"2026-02-01T10:00:00.001Z", @"id":@"new",
++        @"project_id":@"A",@"version_type":@"release",@"dependencies":@[dep],@"files":@[file(n)],
++        @"loaders":@[@"fabric"],@"game_versions":@[@"26.4.1"]};
++    NSString *why=nil;
++    assert(airModCandidate(old,@[v],h,@"26.4.1",@"fabric",&why)==v);
++    assert(!airModCandidate(old,@[v],n,@"26.4.1",@"fabric",&why));
++    assert(!airModCandidate(old,@[v],h,@"26.4",@"fabric",&why));
++    assert(!airModCandidate(old,@[v],h,@"26.4.1",@"quilt",&why));
++    for (NSDictionary *bad in @[@{@"id":@"old"},@{@"project_id":@"B"},@{@"dependencies":@[]},
++            @{@"dependencies":NSNull.null},@{@"files":@[file(n),file(n)]},
++            @{@"date_published":@"unrecognised"},@{@"date_published":@"2025-01-01T12:00:00Z"},
++            @{@"version_type":@"beta"},@{@"files":@[@{@"filename":@"looks-right.jar"}]}]) {
++        NSMutableDictionary *m=[v mutableCopy];[m addEntriesFromDictionary:bad];
++        assert(!airModCandidate(old,@[m],h,@"26.4.1",@"fabric",&why));
++    }
++    NSMutableDictionary *tie=[v mutableCopy];tie[@"id"]=@"other";
++    assert(!airModCandidate(old,(@[v,tie]),h,@"26.4.1",@"fabric",&why));
++    // Pin reproducible Dec 18 published records; the project can publish newer versions.
++    NSData *fixture=[NSData dataWithContentsOfFile:@"tests/air_one_mod_shouldersurfing.json"];
++    NSArray *real=fixture ? [NSJSONSerialization JSONObjectWithData:fixture options:0 error:nil] : nil;
++    assert(real.count==3);
++    NSString *sh=airJarFile(real[0])[@"hashes"][@"sha1"];
++    assert(airModCandidate(real[0],@[real[1]],sh,@"26.3",@"fabric",&why)==real[1]);
++    assert(airModCandidate(real[0],real,sh,@"26.3",@"fabric",&why)==real[2]);
++    NSDictionary *dep2=@{@"dependency_type":@"required", @"project_id":@"other"};
++    assert(airSameDependencies((@[dep,dep2,dep]),(@[dep2,dep,dep])));
++    assert(!airSameDependencies((@[dep,dep2,dep]),(@[dep2,dep2,dep])));
++    puts("PASS: exact release, MC, loader, identity and unchanged dependency declarations");
++} return 0; }
+diff --git a/tests/air_one_mod_shouldersurfing.json b/tests/air_one_mod_shouldersurfing.json
+new file mode 100644
+index 00000000..b7dee30d
+--- /dev/null
++++ b/tests/air_one_mod_shouldersurfing.json
+@@ -0,0 +1,233 @@
++[
++  {
++    "id": "N8UWreTM",
++    "project_id": "kepjj2sy",
++    "version_number": "26.3-5.3.1+fabric",
++    "version_type": "release",
++    "date_published": "2026-11-10T19:50:40.398639Z",
++    "dependencies": [
++      {
++        "version_id": null,
++        "project_id": "Q5UvqqQd",
++        "file_name": null,
++        "dependency_type": "incompatible"
++      },
++      {
++        "version_id": null,
++        "project_id": "ohNO6lps",
++        "file_name": null,
++        "dependency_type": "required"
++      },
++      {
++        "version_id": null,
++        "project_id": "G1s2WpNo",
++        "file_name": null,
++        "dependency_type": "incompatible"
++      },
++      {
++        "version_id": null,
++        "project_id": "P7dR8mSH",
++        "file_name": null,
++        "dependency_type": "required"
++      }
++    ],
++    "files": [
++      {
++        "primary": true,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.3.1.jar",
++        "hashes": {
++          "sha512": "ec3eea5501136089a0e65e505697f278cca812e99e05f821b6f7c08830105cd7de60369c05c47163b29d08c55fe30c91256e3fe62abd9c732aa6798496e61ced",
++          "sha1": "e985bc7235a9854e3bb179299b53241ecdbbe396"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/N8UWreTM/ShoulderSurfing-Fabric-26.3-5.3.1.jar"
++      },
++      {
++        "primary": false,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.3.1-api-sources.jar",
++        "hashes": {
++          "sha1": "809608c884fb93db3413e339af10a3961ff5cb65",
++          "sha512": "b6998d6e5c596bde2fe7c2be34c079d19ce415aa60c775b871b08c5adcdfa478f72f69210913b941148f5bc58a60e94f4b264ca027a465b7343cf827926b7fd9"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/N8UWreTM/ShoulderSurfing-Fabric-26.3-5.3.1-api-sources.jar"
++      },
++      {
++        "primary": false,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.3.1-api.jar",
++        "hashes": {
++          "sha1": "1e5dfd6e308f463b412979ba1883391c12276dff",
++          "sha512": "971e5517a6fcd3922c19419dc64c1094444d845eed88202a36a28a325abaa7424d14f23a4ecbc42452397a847a9d5e39446481519749b7fbd0ae4b8b688acc34"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/N8UWreTM/ShoulderSurfing-Fabric-26.3-5.3.1-api.jar"
++      },
++      {
++        "primary": false,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.3.1-sources.jar",
++        "hashes": {
++          "sha1": "535b18c07bb84c53608c6b11cb17de5935db3e1a",
++          "sha512": "ce5a6b95a03a61fae44ad17423bd426b2150b3d538e4e3c27cc3ad3adde1538978e36014e1fb721e924b6ac34f1f9e83e09504efd5b7e6f7960f74dab594c02a"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/N8UWreTM/ShoulderSurfing-Fabric-26.3-5.3.1-sources.jar"
++      }
++    ],
++    "game_versions": [
++      "26.3"
++    ],
++    "loaders": [
++      "fabric"
++    ]
++  },
++  {
++    "id": "RW0tWb1I",
++    "project_id": "kepjj2sy",
++    "version_number": "26.3-5.4.0+fabric",
++    "version_type": "release",
++    "date_published": "2026-12-12T18:20:16.715211Z",
++    "dependencies": [
++      {
++        "version_id": null,
++        "project_id": "G1s2WpNo",
++        "file_name": null,
++        "dependency_type": "incompatible"
++      },
++      {
++        "version_id": null,
++        "project_id": "ohNO6lps",
++        "file_name": null,
++        "dependency_type": "required"
++      },
++      {
++        "version_id": null,
++        "project_id": "Q5UvqqQd",
++        "file_name": null,
++        "dependency_type": "incompatible"
++      },
++      {
++        "version_id": null,
++        "project_id": "P7dR8mSH",
++        "file_name": null,
++        "dependency_type": "required"
++      }
++    ],
++    "files": [
++      {
++        "primary": true,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.4.0.jar",
++        "hashes": {
++          "sha512": "fec7813b03b560fa820a3d84dbe2918b1d449f0a9f36eb75d49c4ee8716bc8ac80aa72c0aa7791b7b064e2196612590225d79c2f4b39f97d65016697c9097c49",
++          "sha1": "cf2d7070979690759c3a6a19ef068bbf4a9466aa"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/RW0tWb1I/ShoulderSurfing-Fabric-26.3-5.4.0.jar"
++      },
++      {
++        "primary": false,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.4.0-api-sources.jar",
++        "hashes": {
++          "sha512": "4253706c1892cca673e44534c0100cfa06a723a6044b6745b930414d11be7ca04061fa4fdfaa2cfaa0040fbb28931a35816355da737e65e8001f39e3d1be16be",
++          "sha1": "aabb2f6939b057b0d1a11af15ce736149d5142fb"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/RW0tWb1I/ShoulderSurfing-Fabric-26.3-5.4.0-api-sources.jar"
++      },
++      {
++        "primary": false,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.4.0-api.jar",
++        "hashes": {
++          "sha512": "b6a95b8a16024a0f54bc155411f983ca5de6399c1896203b8d0b0eba1fa0bcecf4e99045c04384e70e14fa2c34b8219014d5965c1253ded5440676739895da8e",
++          "sha1": "831fbf9ee240984d81f4fe5dbb34483eb3ca7d85"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/RW0tWb1I/ShoulderSurfing-Fabric-26.3-5.4.0-api.jar"
++      },
++      {
++        "primary": false,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.4.0-sources.jar",
++        "hashes": {
++          "sha1": "0d4cde7bc5cc78e6f095faeb8d6979668bed161c",
++          "sha512": "5c41af411c8bb97d48e687538c154bb29f8b27e255b571902bc20b47734380eb47921e0da397fab411ca44f332f9807d55f2bafd9ca6b69759b248aa0f9c8ae9"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/RW0tWb1I/ShoulderSurfing-Fabric-26.3-5.4.0-sources.jar"
++      }
++    ],
++    "game_versions": [
++      "26.3"
++    ],
++    "loaders": [
++      "fabric"
++    ]
++  },
++  {
++    "id": "kETdXA5c",
++    "project_id": "kepjj2sy",
++    "version_number": "26.3-5.4.1+fabric",
++    "version_type": "release",
++    "date_published": "2026-12-18T21:16:12.987050Z",
++    "dependencies": [
++      {
++        "version_id": null,
++        "project_id": "ohNO6lps",
++        "file_name": null,
++        "dependency_type": "required"
++      },
++      {
++        "version_id": null,
++        "project_id": "P7dR8mSH",
++        "file_name": null,
++        "dependency_type": "required"
++      },
++      {
++        "version_id": null,
++        "project_id": "Q5UvqqQd",
++        "file_name": null,
++        "dependency_type": "incompatible"
++      },
++      {
++        "version_id": null,
++        "project_id": "G1s2WpNo",
++        "file_name": null,
++        "dependency_type": "incompatible"
++      }
++    ],
++    "files": [
++      {
++        "primary": true,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.4.1.jar",
++        "hashes": {
++          "sha512": "f3a6186cac56dafccb1190b82c9d62901be5eaeb682a1f5985fb7605b788f20834a001748fc6eaea21aca43eaf73611505502615d2ad1cb0b9b430b5ad56d086",
++          "sha1": "e07d623faeb59db9c1785fad98b51b104ec2b716"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/kETdXA5c/ShoulderSurfing-Fabric-26.3-5.4.1.jar"
++      },
++      {
++        "primary": false,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.4.1-api-sources.jar",
++        "hashes": {
++          "sha512": "24977e0302b93ae3bf3aa66c692d5272db3d48012be5e0c3925eaf24919c594e920e1e00ec18d9f29b5fcedf93b77255d56ce9c54900e425c57cac067e1f4bc1",
++          "sha1": "48101d20fe2245df4798723c916276cda0c5940d"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/kETdXA5c/ShoulderSurfing-Fabric-26.3-5.4.1-api-sources.jar"
++      },
++      {
++        "primary": false,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.4.1-api.jar",
++        "hashes": {
++          "sha1": "a7257f81d816222822420442d0543125f9991acf",
++          "sha512": "67a3713aca7455396cab2223b57478ba76691ec8f39784eff87eafd7639f0b553efeafd232a32765b8e46ee0d48a0f4049cf8de6074a7bbd87d956601fb6dfce"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/kETdXA5c/ShoulderSurfing-Fabric-26.3-5.4.1-api.jar"
++      },
++      {
++        "primary": false,
++        "filename": "ShoulderSurfing-Fabric-26.3-5.4.1-sources.jar",
++        "hashes": {
++          "sha512": "4c30b39456da46ac7fb39856aa03bc0061ea0061ed07d7122a00c475253af1fb0900da01b9f2b06042a0cc396a05063ac064eabdf745a0e0ced6db1587b009b9",
++          "sha1": "04c534f835c0143bc6eadc7ef8c213f72301af0e"
++        },
++        "url": "https://cdn.modrinth.com/data/kepjj2sy/versions/kETdXA5c/ShoulderSurfing-Fabric-26.3-5.4.1-sources.jar"
++      }
++    ],
++    "game_versions": [
++      "26.3"
++    ],
++    "loaders": [
++      "fabric"
++    ]
++  }
++]
+diff --git a/tests/air_one_mod_swap.c b/tests/air_one_mod_swap.c
+new file mode 100644
+index 00000000..c5be802f
+--- /dev/null
++++ b/tests/air_one_mod_swap.c
+@@ -0,0 +1,40 @@
++// Run from a fresh temporary directory. Uses real links, descriptors, renames.
++#ifdef __APPLE__
++#define _DARWIN_C_SOURCE 1
++#endif
++#define _POSIX_C_SOURCE 200809L
++#include "AirModUpdateSwap.h"
++#include <assert.h>
++
++static void put(int dir,const char *leaf,const char *s) {
++    int fd=openat(dir,leaf,O_CREAT|O_EXCL|O_WRONLY,0600); assert(fd>=0);
++    assert(write(fd,s,strlen(s))==(ssize_t)strlen(s)); assert(!close(fd));
++}
++static void expect(int dir,const char *leaf,const char *s) {
++    int fd=openat(dir,leaf,O_RDONLY|O_NOFOLLOW); char b[16]={0}; assert(fd>=0);
++    assert(read(fd,b,sizeof(b))==(ssize_t)strlen(s) && !strcmp(b,s)); close(fd);
++}
++static struct stat snap(int dir,const char *leaf) {
++    struct stat s;assert(!fstatat(dir,leaf,&s,AT_SYMLINK_NOFOLLOW));return s;
++}
++int main(void) {
++    assert(!mkdir("packA",0700) && !mkdir("packB",0700));
++    int a=open("packA",O_RDONLY|O_DIRECTORY), b=open("packB",O_RDONLY|O_DIRECTORY);
++    const char *l="example.jar.disabled", *stage=".air-stage-1", *bk=".air-undo-1";
++    put(a,l,"original");put(a,stage,"new");put(a,"other.jar","untouched");put(b,l,"packB");
++    struct stat old=snap(a,l), fresh=snap(a,stage);
++    assert(airReplaceOneJar(a,"../packB/example.jar.disabled",stage,bk,&old,&fresh));
++    assert(airReplaceOneJar(a,l,"missing",bk,&old,&fresh));
++    assert(!symlinkat("other.jar",a,"alias.jar"));
++    assert(airReplaceOneJar(a,"alias.jar",stage,bk,&old,&fresh));
++    assert(!symlinkat("other.jar",a,bk));
++    assert(airReplaceOneJar(a,l,stage,bk,&old,&fresh)); assert(!unlinkat(a,bk,0));
++    assert(airReplaceOneJar(a,l,stage,bk,&fresh,&old)); expect(a,l,"original");expect(a,stage,"new");
++    assert(!airReplaceOneJar(a,l,stage,bk,&old,&fresh));
++    expect(a,l,"new"); expect(a,bk,"original");expect(a,"other.jar","untouched");expect(b,l,"packB");
++    assert(airRestoreOneJar(a,l,bk,&old,&fresh)); expect(a,l,"new");
++    assert(!airRestoreOneJar(a,l,bk,&fresh,&old));expect(a,l,"original");
++    assert(faccessat(a,bk,F_OK,0)==-1 && errno==ENOENT);
++    puts("PASS: real per-row update + undo; disabled JAR, stale input, conflict, symlink, traversal, missing stage, separate pack");
++    close(a); close(b);
++}

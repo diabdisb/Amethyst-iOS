@@ -25,16 +25,19 @@ public final class DesktopMenuGuard {
                 if (previous != null || !TARGET.equals(name)) return null;
                 var file = ClassFile.of();
                 var input = file.parse(bytes);
-                var output = file.transformClass(input, ClassTransform.transformingMethods(
+                java.util.function.Predicate<java.lang.classfile.MethodModel> match =
                     method -> method.flags().has(AccessFlag.STATIC)
                         && method.code().isPresent()
                         && method.methodType().stringValue().equals(
-                            DESKTOP_MENU_METHODS.get(method.methodName().stringValue())),
+                            DESKTOP_MENU_METHODS.get(method.methodName().stringValue()));
+                long matches = input.methods().stream().filter(match).count();
+                if (matches == 0) return null;
+                var output = file.transformClass(input, ClassTransform.transformingMethods(match,
                     (builder, element) -> {
                         if (element instanceof CodeModel) builder.withCode(code -> code.return_());
                         else builder.with(element);
                     }));
-                System.err.println("[Air iOS] Skipped macOS desktop-menu operations");
+                System.err.println("[Air iOS] Disabled " + matches + " macOS desktop-menu method(s) in " + name);
                 return output;
             }
         });

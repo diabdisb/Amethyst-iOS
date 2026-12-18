@@ -1,0 +1,49 @@
+diff --git a/Makefile b/Makefile
+index dcbc6ee6..6672ea18 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1236,6 +1236,8 @@ deploy:
+ 	fi
+ 	echo '[Amethyst v$(VERSION)] deploy - end'
+ 
++# Maintenance IPAs already embed the runtimes; other packagers keep both archives.
++PACKAGE_RUNTIME_ZIP ?= 1
+ package: payload
+ 	echo '[Amethyst v$(VERSION)] package - start'
+ 	if [ '$(TEAMID)' != '-1' ] && [ '$(SIGNING_TEAMID)' != '-1' ] && [ -f '$(PROVISIONING)' ] && [ '$(DETECTPLAT)' = 'Darwin' ]; then \
+@@ -1245,9 +1247,9 @@ package: payload
+ 	else \
+ 		echo 'Skipped codesigning. If not intentional, check your variables.'; \
+ 	fi
+-	cd $(OUTPUTDIR); \
++	set -e; cd $(OUTPUTDIR); \
+ 	$(call METHOD_PACKAGE); \
+-	zip --symlinks -r $(OUTPUTDIR)/java_runtimes.zip java_runtimes; \
++	if [ "$(PACKAGE_RUNTIME_ZIP)" != "0" ]; then zip --symlinks -r $(OUTPUTDIR)/java_runtimes.zip java_runtimes; fi; \
+ 	echo '[Amethyst v$(VERSION)] package - end'
+ 
+ dsym: payload
+diff --git a/Natives/MinecraftResourceDownloadTask.m b/Natives/MinecraftResourceDownloadTask.m
+index c97e4c2d..e0dc215b 100644
+--- a/Natives/MinecraftResourceDownloadTask.m
++++ b/Natives/MinecraftResourceDownloadTask.m
+@@ -976,16 +976,9 @@ static BOOL ameDownloadLengthAcceptable(BOOL regular, unsigned long long bytes,
+                         speed:speed
+        estimatedTimeRemaining:eta];
+ 
+-    // 阶段上报：并发下载的库/资源阶段共享全局速率（progress 为不确定模式，靠文件计数推进）
+-    if (self.stageReportingEnabled) {
+-        [manager updateTaskWithId:self.currentDownloadTaskItem.taskId
+-                    stageAtIndex:kMCStageIndexLibraries
+-                            rate:speed];
+-        [manager updateTaskWithId:self.currentDownloadTaskItem.taskId
+-                    stageAtIndex:kMCStageIndexAssets
+-                            rate:speed];
+-    }
+-
++    // Transfer speed belongs to the task. This observer is called immediately
++    // during registration, before downloadVersion: has installed its stages.
++    // Per-file counts, not duplicate global rates, describe library/asset work.
+     if (progress.cancelled) {
+         if (self.currentDownloadTaskItem.state != DownloadTaskStateCancelled &&
+             self.currentDownloadTaskItem.state != DownloadTaskStateCompleted &&
