@@ -1,0 +1,22 @@
+--- a/Natives/JavaLauncher.m
++++ b/Natives/JavaLauncher.m
+@@ -1908,6 +1908,19 @@
+     // （MC 26.3+ 要求的 5.17.0 在 iOS 上会导致 native crash）。
+     // 保留 boot.library.path 以便未来内置 iOS arm64 版 libjnidispatch。
+     PUSH_MARGV_FORMAT(@"-Djna.boot.library.path=%@", frameworksPath);
++    // Use the packaged JNA 5.13 ABI only for vanilla 26.4 point releases.
++    // The unique name prevents older or modded profiles from loading this ABI implicitly.
++    if ([launchTarget isKindOfClass:NSDictionary.class]) {
++        NSString *jnaVersionId = [launchTarget[@"id"] description];
++        if (jnaVersionId.length > 0 &&
++            [jnaVersionId rangeOfString:@"^26[.]4([.][0-9]+)?$" options:NSRegularExpressionSearch].location != NSNotFound) {
++            NSString *jnaIOSDispatch = [frameworksPath stringByAppendingPathComponent:@"libairjnidispatch513.dylib"];
++            if ([NSFileManager.defaultManager fileExistsAtPath:jnaIOSDispatch]) {
++                PUSH_MARGV_LITERAL("-Djna.boot.library.name=airjnidispatch513");
++                NSLog(@"[JNA] Selected packaged iOS dispatch for %@", jnaVersionId);
++            }
++        }
++    }
+ 
+     // ============================================================================
+     // 帧率解锁第四层：JVM 系统属性
