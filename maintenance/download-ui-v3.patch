@@ -1,0 +1,384 @@
+diff --git a/Natives/AI/AIInputBarView.m b/Natives/AI/AIInputBarView.m
+index 1ac4cbd0..44a22887 100644
+--- a/Natives/AI/AIInputBarView.m
++++ b/Natives/AI/AIInputBarView.m
+@@ -1,3 +1,4 @@
++#import "utils.h"
+ //
+ //  AIInputBarView.m
+ //  Amethyst
+@@ -64,7 +65,7 @@ static const CGFloat kBarHMargin = 16.0;
+     self.inputField = [[UITextField alloc] init];
+     self.inputField.translatesAutoresizingMaskIntoConstraints = NO;
+     self.inputField.borderStyle = UITextBorderStyleNone;
+-    self.inputField.placeholder = @"给 Air 发送消息…";
++    self.inputField.placeholder = localize(@"ai.prompt.placeholder", nil);
+     self.inputField.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+     self.inputField.textColor = [UIColor labelColor];
+     self.inputField.font = [UIFont systemFontOfSize:16];
+diff --git a/Natives/AI/AISystemPromptEditorViewController.m b/Natives/AI/AISystemPromptEditorViewController.m
+index e832aed8..0322aabd 100644
+--- a/Natives/AI/AISystemPromptEditorViewController.m
++++ b/Natives/AI/AISystemPromptEditorViewController.m
+@@ -28,7 +28,7 @@
+     UIBarButtonItem *landBugCloseItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose
+                                                                                       target:self
+                                                                                       action:@selector(landBugCloseTapped)];
+-    landBugCloseItem.accessibilityLabel = @"关闭";
++    landBugCloseItem.accessibilityLabel = localize(@"ai.prompt.close", nil);
+     NSMutableArray<UIBarButtonItem *> *items = [NSMutableArray arrayWithObject:landBugCloseItem];
+     if (self.navigationItem.leftBarButtonItem) {
+         [items addObject:self.navigationItem.leftBarButtonItem];   // 保留「恢复默认」
+@@ -44,13 +44,13 @@
+     [[BackgroundManager sharedManager] makeViewControllerTransparent:self];
+ 
+     // 恢复默认
+-    UIBarButtonItem *resetItem = [[UIBarButtonItem alloc] initWithTitle:@"恢复默认"
++    UIBarButtonItem *resetItem = [[UIBarButtonItem alloc] initWithTitle:localize(@"ai.prompt.reset", nil)
+                                                                   style:UIBarButtonItemStylePlain
+                                                                  target:self
+                                                                  action:@selector(resetAction)];
+     self.navigationItem.leftBarButtonItem = resetItem;
+     // 保存
+-    UIBarButtonItem *saveItem = [[UIBarButtonItem alloc] initWithTitle:@"保存"
++    UIBarButtonItem *saveItem = [[UIBarButtonItem alloc] initWithTitle:localize(@"ai.prompt.save", nil)
+                                                                  style:UIBarButtonItemStyleDone
+                                                                 target:self
+                                                                 action:@selector(saveAction)];
+@@ -81,7 +81,7 @@
+     // 提示文案
+     UILabel *hintLabel = [[UILabel alloc] init];
+     hintLabel.translatesAutoresizingMaskIntoConstraints = NO;
+-    hintLabel.text = @"这会注入到每次对话的最前面，用于约定 Air 助手的行为方式。";
++    hintLabel.text = localize(@"ai.prompt.hint", nil);
+     hintLabel.font = [UIFont systemFontOfSize:12];
+     hintLabel.textColor = [UIColor secondaryLabelColor];
+     hintLabel.numberOfLines = 0;
+diff --git a/Natives/AI/AiAgent.m b/Natives/AI/AiAgent.m
+index 89800d14..b6ab32d7 100644
+--- a/Natives/AI/AiAgent.m
++++ b/Natives/AI/AiAgent.m
+@@ -10,6 +10,7 @@
+ #import "AiAPIClient.h"
+ #import "AiToolRegistry.h"
+ #import "AiSafetyManager.h"
++#import "utils.h"
+ 
+ /// 工具循环最多轮数
+ static const NSInteger kMaxToolRounds = 10;
+@@ -197,6 +198,13 @@ static NSString * const kAiSessionMessagesDidChangeNotification = @"AiSessionMes
+             "你可以并行执行多个工具调用；下载类工具可后台执行（wait=false）后继续做其它事，稍后用 check_downloads 查进度。"
+             "当用户的请求可以通过这些工具完成时，请主动调用合适的工具去执行，而不是只给出文字建议；也请结合工具返回结果继续推进任务。"];
+     }
++    NSString *replyLanguage = AmeLauncherEffectiveLanguageCode() ?: @"en";
++    systemPrompt = [systemPrompt stringByAppendingFormat:
++        @"\n\nReply in the user's latest message language, or in the launcher language (%@) when unclear. "
++        "For an English message or fallback English, write explanations, questions and approval descriptions in English. "
++        "Do not switch languages merely because a tool or example uses another language. "
++        "An explicit user request for another reply language takes precedence. Keep tool identifiers unchanged.",
++        replyLanguage];
+     if (systemPrompt.length > 0) {
+         [payloadMessages addObject:[AiMessage messageWithRole:@"system" content:systemPrompt]];
+     }
+diff --git a/Natives/LauncherPreferencesViewController.m b/Natives/LauncherPreferencesViewController.m
+index ad0c20d8..3f139725 100644
+--- a/Natives/LauncherPreferencesViewController.m
++++ b/Natives/LauncherPreferencesViewController.m
+@@ -1451,7 +1451,7 @@
+               @"type": self.typeSwitch
+             },
+             @{@"key": @"system_prompt",
+-              @"title": @"系统提示词",
++              @"title": localize(@"ai.system_prompt.title", nil),
+               @"icon": @"text.book.closed.fill",
+               @"type": self.typeButton,
+               @"action": ^void(){
+diff --git a/Natives/MinecraftResourceDownloadTask.m b/Natives/MinecraftResourceDownloadTask.m
+index 2d74986f..c97e4c2d 100644
+--- a/Natives/MinecraftResourceDownloadTask.m
++++ b/Natives/MinecraftResourceDownloadTask.m
+@@ -63,7 +63,7 @@ static const NSUInteger kMCStageIndexVerify = 5;
+     static dispatch_once_t onceToken;
+     dispatch_once(&onceToken, ^{
+         NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration defaultSessionConfiguration];
+-        configuration.timeoutIntervalForRequest = 86400;
++        configuration.timeoutIntervalForRequest = 45; // Time without new data, not a whole-file deadline.
+         // 参考 FCL（FoldCraftLauncher）和 ZalithLauncher2：高并发下载加速。
+         // FCL 在 Java 端使用 OkHttp 的线程池并发下载，本项目对应在 NSURLSession
+         // 层面提升 HTTPMaximumConnectionsPerHost。从 16 提升到 24，加速原版数百个
+@@ -210,7 +210,8 @@ static BOOL ameDownloadLengthAcceptable(BOOL regular, unsigned long long bytes,
+               name, (long)(retryCount + 1), (long)attemptCount,
+               (unsigned long)(candidateIndex + 1), (unsigned long)mirrorCandidates.count);
+     }
+-    NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:replacedURL]];
++    NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:replacedURL]
++                                            cachePolicy:NSURLRequestUseProtocolCachePolicy timeoutInterval:45];
+     __block NSProgress *progress;
+     __weak MinecraftResourceDownloadTask *weakSelf = self;
+     __block NSURLSessionDownloadTask *task = [self.manager downloadTaskWithRequest:request progress:nil
+@@ -221,7 +222,7 @@ static BOOL ameDownloadLengthAcceptable(BOOL regular, unsigned long long bytes,
+             [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+             return [NSURL fileURLWithPath:path];
+         }
+-        progress = [weakSelf.manager downloadProgressForTask:task];
++        progress = [weakSelf.manager downloadProgressForTask:task] ?: progress;
+         if (!size && task) {
+             [weakSelf addDownloadTaskToProgress:task size:response.expectedContentLength];
+             [weakSelf.fileList addObject:name];
+@@ -230,6 +231,9 @@ static BOOL ameDownloadLengthAcceptable(BOOL regular, unsigned long long bytes,
+         [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+         return [NSURL fileURLWithPath:path];
+     } completionHandler:^(NSURLResponse * _Nonnull response, NSURL * _Nullable filePath, NSError * _Nullable error) {
++        // The destination callback does not run on transport failure. Keep the
++        // old contribution so a failed attempt cannot strand the aggregate.
++        NSProgress *attemptProgress = progress ?: [weakSelf.manager downloadProgressForTask:task];
+         if (self.progress.cancelled) {
+             // Ignore any further errors
+         } else if (error != nil) {
+@@ -246,10 +250,15 @@ static BOOL ameDownloadLengthAcceptable(BOOL regular, unsigned long long bytes,
+                 
+                 // 延迟重试（缩短到 0.5 秒，避免数百个文件重试时累加延迟过长）
+                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
++                    if (weakSelf.progress.cancelled) return;
+                     NSURLSessionDownloadTask *retryTask = [weakSelf createDownloadTask:url size:size sha:sha altName:altName toPath:path retryCount:nextRetry success:success];
+-                    if (retryTask) {
+-                        [retryTask resume];
++                    // Known-size attempts register their byte budget on creation.
++                    // Register its replacement before settling it, so 100% cannot
++                    // briefly appear between this attempt and the new one.
++                    if (size > 0 && attemptProgress.totalUnitCount > attemptProgress.completedUnitCount) {
++                        attemptProgress.completedUnitCount = attemptProgress.totalUnitCount;
+                     }
++                    [retryTask resume];
+                 });
+             } else {
+                 [weakSelf finishDownloadWithError:error file:name];
+@@ -283,10 +292,15 @@ static BOOL ameDownloadLengthAcceptable(BOOL regular, unsigned long long bytes,
+ 
+                 // SHA 失败重试延迟缩短到 0.3 秒
+                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
++                    if (weakSelf.progress.cancelled) return;
+                     NSURLSessionDownloadTask *retryTask = [weakSelf createDownloadTask:url size:size sha:sha altName:altName toPath:path retryCount:nextRetry success:success];
+-                    if (retryTask) {
+-                        [retryTask resume];
++                    // Known-size attempts register their byte budget on creation.
++                    // Register its replacement before settling it, so 100% cannot
++                    // briefly appear between this attempt and the new one.
++                    if (size > 0 && attemptProgress.totalUnitCount > attemptProgress.completedUnitCount) {
++                        attemptProgress.completedUnitCount = attemptProgress.totalUnitCount;
+                     }
++                    [retryTask resume];
+                 });
+             } else {
+                 // 阶段5修复（参照 FCL）：SHA1 校验失败也记录到 failedFiles，不取消整批任务
+@@ -312,13 +326,15 @@ static BOOL ameDownloadLengthAcceptable(BOOL regular, unsigned long long bytes,
+                 }
+             }
+         } else {
+-            progress.totalUnitCount = progress.completedUnitCount;
++            // Capture the file outcome before publishing final progress.
+             [self mc_recordStageFileFinishedAtPath:path];
++            progress.totalUnitCount = progress.completedUnitCount;
+             if (success) success();
+         }
+     }];
+ 
+     if (size && task) {
++        progress = [self.manager downloadProgressForTask:task];
+         [self addDownloadTaskToProgress:task size:size];
+         [self.fileList addObject:name];
+     }
+diff --git a/Natives/PLTaskProgressViewController.m b/Natives/PLTaskProgressViewController.m
+index cbc7f1e4..072c1715 100644
+--- a/Natives/PLTaskProgressViewController.m
++++ b/Natives/PLTaskProgressViewController.m
+@@ -345,7 +345,7 @@ static NSString *PLFormatDuration(NSTimeInterval seconds) {
+     self.messageLabel.hidden = (stage.message.length == 0);
+ 
+     // 进度条 + 百分比 + 速率；不确定进度（-1）：流动动画且不显示百分比
+-    double rate = stage.rateBytesPerSec > 0.0 ? stage.rateBytesPerSec : task.speed;
++    double rate = task.resourceType == DownloadTaskResourceTypeMinecraft ? 0.0 : stage.rateBytesPerSec;
+     NSString *rateText = rate > 0.0 ? PLFormatSpeed(rate) : nil;
+     if (stage.progress >= 0.0) {
+         double clamped = MIN(1.0, MAX(0.0, stage.progress));
+@@ -376,7 +376,7 @@ static NSString *PLFormatDuration(NSTimeInterval seconds) {
+ /// 双维度文案：优先组合"文件数 + 字节"，仅有其一则单独展示
+ - (NSString *)dimsTextForStage:(PLTaskStage *)stage task:(DownloadTaskItem *)task {
+     BOOL hasFileCount = (stage.totalFileCount > 0);
+-    BOOL hasBytes = (task.totalSize > 0);
++    BOOL hasBytes = (task.resourceType != DownloadTaskResourceTypeMinecraft && task.totalSize > 0);
+     if (hasFileCount && hasBytes) {
+         return [NSString stringWithFormat:PLTaskProgressText(@"taskProgress.fileCount.format", localize(@"i18n_str_1304", nil)),
+                 (long)stage.completedFileCount, (long)stage.totalFileCount,
+@@ -395,7 +395,8 @@ static NSString *PLFormatDuration(NSTimeInterval seconds) {
+ 
+ /// ETA 文案：优先按"剩余字节 / 速率"估算，其次沿用 manager 上报的 estimatedTimeRemaining
+ - (NSString *)etaTextForStage:(PLTaskStage *)stage task:(DownloadTaskItem *)task {
+-    double rate = task.speed > 0.0 ? task.speed : stage.rateBytesPerSec;
++    if (task.resourceType == DownloadTaskResourceTypeMinecraft) return nil;
++    double rate = stage.rateBytesPerSec;
+     NSTimeInterval eta = 0.0;
+     if (rate > 0.0 && task.totalSize > 0 && task.downloadedSize >= 0 && task.totalSize > task.downloadedSize) {
+         eta = (double)(task.totalSize - task.downloadedSize) / rate;
+@@ -528,8 +529,8 @@ static __weak PLTaskProgressViewController *PLTaskProgressActiveInstance = nil;
+ 
+     [NSLayoutConstraint activateConstraints:@[
+         [self.scrollView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+-        [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+-        [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
++        [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor],
++        [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor],
+         [self.scrollView.bottomAnchor constraintEqualToAnchor:self.footerView.topAnchor],
+ 
+         [self.contentStack.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor],
+@@ -663,6 +664,8 @@ static __weak PLTaskProgressViewController *PLTaskProgressActiveInstance = nil;
+     self.totalValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightMedium];
+     self.totalValueLabel.textColor = [UIColor labelColor];
+     self.totalValueLabel.textAlignment = NSTextAlignmentRight;
++    self.totalValueLabel.adjustsFontSizeToFitWidth = YES;
++    self.totalValueLabel.minimumScaleFactor = 0.75;
+     [totalCard addSubview:self.totalValueLabel];
+ 
+     self.totalProgressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+@@ -726,8 +729,8 @@ static __weak PLTaskProgressViewController *PLTaskProgressActiveInstance = nil;
+     self.cancelButton.hidden = YES;
+ 
+     [NSLayoutConstraint activateConstraints:@[
+-        [self.footerView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
+-        [self.footerView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
++        [self.footerView.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:16],
++        [self.footerView.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-16],
+         [self.footerView.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-12],
+ 
+         [totalCard.topAnchor constraintEqualToAnchor:self.footerView.topAnchor],
+@@ -760,7 +763,12 @@ static __weak PLTaskProgressViewController *PLTaskProgressActiveInstance = nil;
+ - (UIButton *)makeFooterButton {
+     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+     button.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+-    button.contentEdgeInsets = UIEdgeInsetsMake(8, 14, 8, 14);
++    button.contentEdgeInsets = UIEdgeInsetsMake(10, 10, 10, 10);
++    button.titleLabel.adjustsFontSizeToFitWidth = YES;
++    button.titleLabel.minimumScaleFactor = 0.75;
++    NSLayoutConstraint *tapHeight = [button.heightAnchor constraintGreaterThanOrEqualToConstant:44];
++    tapHeight.priority = UILayoutPriorityRequired - 1; // Allow UIStackView to hide an action at zero height.
++    tapHeight.active = YES;
+     button.layer.cornerRadius = 10.0;
+     button.layer.cornerCurve = kCACornerCurveContinuous;   // ★ [CORNER-FIX] 连续圆角(与系统卡片一致)
+     button.layer.masksToBounds = YES;
+@@ -1143,40 +1151,13 @@ static __weak PLTaskProgressViewController *PLTaskProgressActiveInstance = nil;
+     }
+ }
+ 
+-/// 全部阶段加权汇总进度（每阶段等权；Skipped 计满；不确定的运行中阶段按半程估算）
++// Use the same task progress and throughput as Download Center.
+ - (double)overallProgressForTask:(DownloadTaskItem *)task {
+-    if (task.stages.count == 0) {
+-        return task.progress; // 可能为 -1（不确定），由调用方处理
+-    }
+-    double sum = 0.0;
+-    for (PLTaskStage *stage in task.stages) {
+-        switch (stage.status) {
+-            case PLTaskStageStatusCompleted:
+-            case PLTaskStageStatusSkipped:
+-                sum += 1.0;
+-                break;
+-            case PLTaskStageStatusRunning: {
+-                double p = stage.progress;
+-                sum += (p >= 0.0) ? MIN(1.0, MAX(0.0, p)) : 0.5;
+-                break;
+-            }
+-            default:
+-                // Pending / Failed 不计入
+-                break;
+-        }
+-    }
+-    return sum / (double)task.stages.count;
++    return task.progress;
+ }
+ 
+-/// 实时速率：优先汇总运行中阶段的上报速率，回退任务级 speed
+ - (double)effectiveRateForTask:(DownloadTaskItem *)task {
+-    double stageRate = 0.0;
+-    for (PLTaskStage *stage in task.stages) {
+-        if (stage.status == PLTaskStageStatusRunning) {
+-            stageRate += stage.rateBytesPerSec;
+-        }
+-    }
+-    return stageRate > 0.0 ? stageRate : task.speed;
++    return task.speed;
+ }
+ 
+ #pragma mark - 按钮区
+diff --git a/Natives/resources/en.lproj/Localizable.strings b/Natives/resources/en.lproj/Localizable.strings
+index c2e0db10..5f03f243 100644
+--- a/Natives/resources/en.lproj/Localizable.strings
++++ b/Natives/resources/en.lproj/Localizable.strings
+@@ -2287,3 +2287,9 @@
+ "terracotta_log" = "Log";
+ "terracotta_log_empty" = "No log yet";
+ "terracotta_copy_log" = "Copy log";
++
++"ai.prompt.close" = "Close";
++"ai.prompt.reset" = "Reset to Default";
++"ai.prompt.save" = "Save";
++"ai.prompt.hint" = "These instructions apply to each Air AI conversation.";
++"ai.prompt.placeholder" = "Message Air…";
+diff --git a/Natives/resources/zh-Hans.lproj/Localizable.strings b/Natives/resources/zh-Hans.lproj/Localizable.strings
+index 93c04ec2..30076a80 100644
+--- a/Natives/resources/zh-Hans.lproj/Localizable.strings
++++ b/Natives/resources/zh-Hans.lproj/Localizable.strings
+@@ -2121,3 +2121,9 @@
+ "terracotta_log" = "日志";
+ "terracotta_log_empty" = "暂无日志";
+ "terracotta_copy_log" = "复制日志";
++
++"ai.prompt.close" = "关闭";
++"ai.prompt.reset" = "恢复默认";
++"ai.prompt.save" = "保存";
++"ai.prompt.hint" = "这些说明适用于每次 Air AI 对话。";
++"ai.prompt.placeholder" = "给 Air 发送消息…";
+diff --git a/Natives/resources/zh-Hant.lproj/Localizable.strings b/Natives/resources/zh-Hant.lproj/Localizable.strings
+index 8e0d1a89..597c113f 100644
+--- a/Natives/resources/zh-Hant.lproj/Localizable.strings
++++ b/Natives/resources/zh-Hant.lproj/Localizable.strings
+@@ -2246,3 +2246,9 @@
+ "multiplayer.unavailable.title" = "連線功能無法使用";  // ★ [AUDIT-DECIDE]
+ "multiplayer.unavailable.message" = "libterracotta 函式庫未連結。請依 README 中「陶瓦聯機整合」章節下載 xcframework 後重新建置。";  // ★ [AUDIT-DECIDE]
+ "preference.profile.title.lwjgl_version" = "LWJGL 版本";  // ★ [AUDIT-DECIDE]
++
++"ai.prompt.close" = "關閉";
++"ai.prompt.reset" = "恢復預設";
++"ai.prompt.save" = "儲存";
++"ai.prompt.hint" = "這些說明適用於每次 Air AI 對話。";
++"ai.prompt.placeholder" = "傳訊息給 Air…";
+diff --git a/scripts/mobile_controls/verify_download_ui_v3.py b/scripts/mobile_controls/verify_download_ui_v3.py
+new file mode 100644
+index 00000000..2fbfcbfe
+--- /dev/null
++++ b/scripts/mobile_controls/verify_download_ui_v3.py
+@@ -0,0 +1,25 @@
++from pathlib import Path
++import sys
++root = Path(sys.argv[1])
++def read(name): return (root / "Natives" / name).read_text()
++download = read("MinecraftResourceDownloadTask.m")
++assert "configuration.timeoutIntervalForRequest = 45;" in download
++assert "timeoutInterval:45" in download and "timeoutIntervalForRequest = 86400" not in download
++for loc in download.split("NSURLSessionDownloadTask *retryTask = ")[1:]:
++    assert loc.index("createDownloadTask:") < loc.index("attemptProgress.completedUnitCount =") < loc.index("[retryTask resume]")
++assert download.count("if (weakSelf.progress.cancelled) return;") >= 2
++assert "progress = [self.manager downloadProgressForTask:task];\n        [self addDownloadTaskToProgress:" in download
++ui = read("PLTaskProgressViewController.m")
++for name in ("scrollView", "footerView"):
++    for side in ("leading", "trailing"):
++        assert f"{name}.{side}Anchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.{side}Anchor" in ui
++assert "return task.progress;" in ui and "return task.speed;" in ui
++assert "adjustsFontSizeToFitWidth = YES" in ui
++agent = read("AI/AiAgent.m")
++assert agent.index("AmeLauncherEffectiveLanguageCode()") < agent.index('messageWithRole:@"system"')
++for lang in ("en", "zh-Hans", "zh-Hant"):
++    strings = read(f"resources/{lang}.lproj/Localizable.strings")
++    for key in ("close", "reset", "save", "hint", "placeholder"):
++        assert strings.count(f'"ai.prompt.{key}" = ') == 1
++assert '"ai.prompt.save" = "Save";' in read("resources/en.lproj/Localizable.strings")
++print("Source checks passed: bounded timeout, retry registration order, shared totals, safe areas and AI locale.")
