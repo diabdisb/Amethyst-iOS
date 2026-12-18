@@ -1,0 +1,220 @@
+diff --git a/Natives/LauncherPrefContCfgViewController.m b/Natives/LauncherPrefContCfgViewController.m
+index 3aacb9f9..eee29b24 100644
+--- a/Natives/LauncherPrefContCfgViewController.m
++++ b/Natives/LauncherPrefContCfgViewController.m
+@@ -21,7 +21,6 @@ typedef void(^CreateView)(UITableViewCell *, NSString *, NSDictionary *);
+ @interface LauncherPrefContCfgViewController ()<UITextFieldDelegate, UIPopoverPresentationControllerDelegate, UIPickerViewDataSource, UIPickerViewDelegate>
+ @property(nonatomic) NSString *currentFileName;
+ @property(nonatomic) NSMutableDictionary *currentMappings;
+-@property(nonatomic) NSDictionary *keycodePlist;
+ @property(nonatomic) UIPickerView *editPickMapping;
+ @property(nonatomic) UIToolbar *editPickToolbar;
+ @property(nonatomic) UITextField *activeTextField;
+@@ -39,8 +38,6 @@ typedef void(^CreateView)(UITableViewCell *, NSString *, NSDictionary *);
+     [super viewDidLoad];
+     [self setTitle:localize(@"preference.title.default_gamepad_ctrl", nil)];
+     
+-    self.keycodePlist = [NSDictionary dictionaryWithContentsOfFile:[[NSBundle mainBundle] pathForResource:@"glfw_keycodes" ofType:@"plist"]];
+-    
+     self.keyCodeMap = [[NSMutableArray alloc] init];
+     self.keyValueMap = [[NSMutableArray alloc] init];
+     initKeycodeTable(self.keyCodeMap, self.keyValueMap);
+@@ -163,7 +160,9 @@ typedef void(^CreateView)(UITableViewCell *, NSString *, NSDictionary *);
+             view.inputView = self.editPickMapping;
+             cell.accessoryView = view;
+         }
+-        view.text = self.keyCodeMap[[self.keyValueMap indexOfObject:keycode]];
++        NSUInteger keyIndex = keycode ? [self.keyValueMap indexOfObject:keycode] : NSNotFound;
++        view.text = keyIndex < self.keyCodeMap.count ? self.keyCodeMap[keyIndex] : @"";
++        view.placeholder = keyIndex < self.keyCodeMap.count ? nil : @"Unmapped";
+         objc_setAssociatedObject(view, @"gamepad_button", item[@"name"], OBJC_ASSOCIATION_ASSIGN);
+         objc_setAssociatedObject(view, @"item", item, OBJC_ASSOCIATION_ASSIGN);
+     } else if(indexPath.section == 3) {
+@@ -237,16 +236,18 @@ typedef void(^CreateView)(UITableViewCell *, NSString *, NSDictionary *);
+ - (void)textFieldDidBeginEditing:(UITextField *)textField
+ {
+     self.activeTextField = textField;
+-    [self.editPickMapping selectRow:[self.keyCodeMap indexOfObject:textField.text] inComponent:0 animated:NO];
++    NSUInteger row = textField.text.length ? [self.keyCodeMap indexOfObject:textField.text] : NSNotFound;
++    if (self.keyCodeMap.count) {
++        [self.editPickMapping selectRow:row < self.keyCodeMap.count ? (NSInteger)row : 0 inComponent:0 animated:NO];
++    }
+ }
+ - (void)textFieldDidEndEditing:(UITextField *)textField
+ {
+-    UITableViewCell *cell = (UITableViewCell *)textField.superview;
+-    NSMutableDictionary *item = objc_getAssociatedObject(cell.accessoryView, @"item");
+-    if(![textField.text hasPrefix:@"SPECIALBTN"]) {
+-        item[@"keycode"] = self.keycodePlist[[@"GLFW_KEY_" stringByAppendingString:textField.text]];
+-    } else {
+-        item[@"keycode"] = self.keycodePlist[textField.text];
++    NSMutableDictionary *item = objc_getAssociatedObject(textField, @"item");
++    NSUInteger row = textField.text.length ? [self.keyCodeMap indexOfObject:textField.text] : NSNotFound;
++    // Leave an unsupported mapping unchanged unless the user picks a known value.
++    if (row < self.keyValueMap.count) {
++        item[@"keycode"] = self.keyValueMap[row];
+     }
+     self.activeTextField = nil;
+ }
+diff --git a/Natives/MinecraftResourceDownloadTask.m b/Natives/MinecraftResourceDownloadTask.m
+index 078c9a89..2d74986f 100644
+--- a/Natives/MinecraftResourceDownloadTask.m
++++ b/Natives/MinecraftResourceDownloadTask.m
+@@ -147,15 +147,27 @@ static const NSUInteger kMCStageIndexVerify = 5;
+     return candidates.firstObject.absoluteString ?: originalURL;
+ }
+ 
++// Game metadata's size is optional (0 means unknown). Never reuse an empty
++// artifact; when known, reject length mismatches even with SHA checks turned off.
++static BOOL ameDownloadLengthAcceptable(BOOL regular, unsigned long long bytes, unsigned long long expected) {
++    return regular && bytes > 0 && (expected == 0 || bytes == expected);
++}
++
++- (BOOL)checkDownloadedFile:(NSString *)path expectedSize:(NSUInteger)size sha:(NSString *)sha altName:(NSString *)altName {
++    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path.stringByResolvingSymlinksInPath error:nil];
++    if (!ameDownloadLengthAcceptable([attrs.fileType isEqualToString:NSFileTypeRegular], attrs.fileSize, size)) {
++        return NO;
++    }
++    return [self checkSHA:sha forFile:path altName:altName];
++}
++
+ // Add file to the queue
+ - (NSURLSessionDownloadTask *)createDownloadTask:(NSString *)url size:(NSUInteger)size sha:(NSString *)sha altName:(NSString *)altName toPath:(NSString *)path success:(void (^)())success {
+     return [self createDownloadTask:url size:size sha:sha altName:altName toPath:path retryCount:0 success:success];
+ }
+ 
+ - (NSURLSessionDownloadTask *)createDownloadTask:(NSString *)url size:(NSUInteger)size sha:(NSString *)sha altName:(NSString *)altName toPath:(NSString *)path retryCount:(NSInteger)retryCount success:(void (^)())success {
+-    BOOL fileExists = [NSFileManager.defaultManager fileExistsAtPath:path];
+-    // logSuccess?
+-    if (fileExists && [self checkSHA:sha forFile:path altName:altName]) {
++    if ([self checkDownloadedFile:path expectedSize:size sha:sha altName:altName]) {
+         // 阶段计数：已存在且校验通过的文件计入"库/资源"维度（重试调用不会进入此分支）
+         if (retryCount == 0) {
+             [self mc_recordStageFileStartedAtPath:path];
+@@ -260,11 +272,11 @@ static const NSUInteger kMCStageIndexVerify = 5;
+                     weakSelf.progress.completedUnitCount += 1;
+                 }
+             }
+-        } else if (![self checkSHA:sha forFile:path altName:altName]) {
++        } else if (![self checkDownloadedFile:path expectedSize:size sha:sha altName:altName]) {
+             // SHA1 校验失败也尝试重试（同样按候选列表轮换故障转移）
+             if (retryCount + 1 < attemptCount) {
+                 NSInteger nextRetry = retryCount + 1;
+-                NSLog(@"[MCDL] SHA1 mismatch, retrying %@ (attempt %ld/%ld)", name, (long)(nextRetry + 1), (long)attemptCount);
++                NSLog(@"[MCDL] Size or SHA1 mismatch, retrying %@ (attempt %ld/%ld)", name, (long)(nextRetry + 1), (long)attemptCount);
+ 
+                 // 删除损坏的文件
+                 [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+@@ -281,10 +293,10 @@ static const NSUInteger kMCStageIndexVerify = 5;
+                 @synchronized(weakSelf.failedFiles) {
+                     [weakSelf.failedFiles addObject:@{
+                         @"name": path.lastPathComponent ?: @"unknown",
+-                        @"error": @"SHA1 mismatch"
++                        @"error": @"Size or SHA1 mismatch"
+                     }];
+                 }
+-                NSLog(@"[MCDL] SHA1 mismatch for '%@', added to failedFiles (total failed: %lu), other downloads will continue",
++                NSLog(@"[MCDL] Size or SHA1 mismatch for '%@', added to failedFiles (total failed: %lu), other downloads will continue",
+                       path.lastPathComponent, (unsigned long)weakSelf.failedFiles.count);
+                 // 阶段计数：SHA 校验最终失败的文件也计入完成数
+                 [weakSelf mc_recordStageFileFinishedAtPath:path];
+diff --git a/Natives/customcontrols/ControlDrawer.m b/Natives/customcontrols/ControlDrawer.m
+index 84f29ce6..ec531881 100644
+--- a/Natives/customcontrols/ControlDrawer.m
++++ b/Natives/customcontrols/ControlDrawer.m
+@@ -27,7 +27,7 @@
+ 
+ - (void)restoreButtonVisibility {
+     for (ControlButton *button in self.buttons) {
+-        button.hidden = !self.areButtonsVisible;
++        button.hidden = self.hidden || !self.areButtonsVisible;
+     }
+ }
+ 
+diff --git a/scripts/mobile_controls/verify_issue_fixes.py b/scripts/mobile_controls/verify_issue_fixes.py
+new file mode 100644
+index 00000000..c0d57768
+--- /dev/null
++++ b/scripts/mobile_controls/verify_issue_fixes.py
+@@ -0,0 +1,41 @@
++"""Portable checks of download length and gamepad picker behavior; not UIKit tests."""
++import itertools
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++src=Path(sys.argv[1])/"Natives"
++download=(src/"MinecraftResourceDownloadTask.m").read_text()
++assert download.count("checkDownloadedFile:path expectedSize:size sha:sha altName:altName")==2
++assert "return [self checkSHA:sha forFile:path altName:altName]" in download
++predicate=download.split("static BOOL ameDownloadLengthAcceptable",1)[1].split("\n}",1)[0]
++cases=[]
++for regular, actual, expected in itertools.product((0,1),(0,1,7,8,9,1<<40),(0,1,8,1<<40)):
++    result=int(regular==1 and actual!=0 and (not expected or actual==expected))
++    cases.append(f"assert(ameDownloadLengthAcceptable({regular},{actual}ULL,{expected}ULL)=={result});")
++program="#include <assert.h>\ntypedef int BOOL;\nstatic BOOL ameDownloadLengthAcceptable"+predicate+"\n}\nint main(void){\n"+"\n".join(cases)+"\n}\n"
++with tempfile.TemporaryDirectory() as tmp:
++    file,exe=Path(tmp)/"test.c",Path(tmp)/"test"
++    file.write_text(program)
++    subprocess.run(["cc","-std=c99","-Wall","-Werror",str(file),"-o",str(exe)],check=True)
++    subprocess.run([str(exe)],check=True)
++print(f"Download size: {len(cases)} compiled cases passed; checks run on reuse and completion")
++cfg=(src/"LauncherPrefContCfgViewController.m").read_text()
++for expression in (
++    'keyIndex < self.keyCodeMap.count ? self.keyCodeMap[keyIndex] : @""',
++    'row < self.keyCodeMap.count ? (NSInteger)row : 0',
++    'if (row < self.keyValueMap.count)',
++    'objc_getAssociatedObject(textField, @"item")',
++):
++    assert expression in cfg,expression
++print("Gamepad picker: display, editing, and write paths have range checks (source verification)")
++
++drawer=(src/"customcontrols/ControlDrawer.m").read_text()
++surface=(src/"SurfaceViewController.m").read_text()
++section=surface.split("- (void)updateControlHiddenState:(BOOL)hide {",1)[1].split("- (void)updateGrabState",1)[0]
++assert "ControlSubButton.class]) continue;" in section
++assert "restoreButtonVisibility" in section
++assert "button.hidden = self.hidden || !self.areButtonsVisible;" in drawer
++assert "[self updateControlHiddenState:NO]" not in surface
++print("Drawer visibility: parent owns children; hide state survives grab changes (source verification)")
+diff --git a/Natives/SurfaceViewController.m b/Natives/SurfaceViewController.m
+index 98c31ee7..391f34bc 100644
+--- a/Natives/SurfaceViewController.m
++++ b/Natives/SurfaceViewController.m
+@@ -1531,17 +1516,15 @@ static UIView *findSDL_uikitview(UIView *root);
+ - (void)updateControlHiddenState:(BOOL)hide {
+     for (UIView *view in self.ctrlView.subviews) {
+         ControlButton *button = (ControlButton *)view;
+-        if (!button.canBeHidden) continue;
+-        BOOL hidden = hide || !(
+-            (isGrabbing && [button.properties[@"displayInGame"] boolValue]) ||
+-            (!isGrabbing && [button.properties[@"displayInMenu"] boolValue]));
+-        if (!hidden && ![button isKindOfClass:ControlSubButton.class]) {
+-            button.hidden = hidden;
+-            if ([button isKindOfClass:ControlDrawer.class]) {
+-                [(ControlDrawer *)button restoreButtonVisibility];
+-            }
+-        } else if (hidden) {
+-            button.hidden = hidden;
++        // The drawer owns its children's visibility across pause and resume.
++        if ([button isKindOfClass:ControlSubButton.class]) continue;
++        if (button.canBeHidden) {
++            button.hidden = hide || !(
++                (isGrabbing && [button.properties[@"displayInGame"] boolValue]) ||
++                (!isGrabbing && [button.properties[@"displayInMenu"] boolValue]));
++        }
++        if ([button isKindOfClass:ControlDrawer.class]) {
++            [(ControlDrawer *)button restoreButtonVisibility];
+         }
+     }
+ }
+@@ -1557,7 +1540,7 @@ static UIView *findSDL_uikitview(UIView *root);
+     self.scrollPanGesture.enabled = !isGrabbing;
+     self.mousePointerView.hidden = isGrabbing || !virtualMouseEnabled;
+     [self setNeedsUpdateOfPrefersPointerLocked];
+-    [self updateControlHiddenState:NO];
++    [self updateControlHiddenState:self.toggleHidden];
+ }
+ 
+ // Task87：LTW × MC 26.x 兼容性预检 ------------------------------------------
