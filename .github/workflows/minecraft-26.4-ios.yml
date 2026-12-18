@@ -15,11 +15,21 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    name: Build on ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            label: apple-silicon
+          - runner: macos-15-intel
+            label: intel
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     env:
       GIT_LFS_SKIP_SMUDGE: '1'
       BUILD_MOBILEGL: '0'
+      HOST_POOL: ${{ matrix.label }}
       AIR_SOURCE: '76baae8bb3bd2bef1cd8a92428bfadd0ecfd0fca'
     steps:
       - name: Check out build recipe
@@ -49,6 +59,7 @@ jobs:
           for xcode in /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.app; do
             if [[ -d "$xcode" ]]; then sudo xcode-select -s "$xcode/Contents/Developer"; break; fi
           done
+          uname -m
           xcodebuild -version
           sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
           printf 'SDKPATH=%s\n' "$sdk" >> "$GITHUB_ENV"
@@ -97,7 +108,7 @@ jobs:
           mkdir -p output
           python3 - <<'PY'
           from pathlib import Path
-          import hashlib, json, os, plistlib, shutil, zipfile
+          import hashlib, json, os, plistlib, shutil, subprocess, tempfile, zipfile
 
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
@@ -111,6 +122,13 @@ jobs:
               bundle_id = metadata["CFBundleIdentifier"]
               if bundle_id != "com.air-devs.air":
                   raise SystemExit(f"Unexpected bundle ID: {bundle_id}")
+              executable = plist_path.rsplit("/", 1)[0] + "/" + metadata["CFBundleExecutable"]
+              with tempfile.TemporaryDirectory() as temp:
+                  binary = Path(temp, "app-binary")
+                  binary.write_bytes(ipa.read(executable))
+                  archs = subprocess.check_output(["xcrun", "lipo", "-archs", str(binary)], text=True).split()
+                  if archs != ["arm64"]:
+                      raise SystemExit(f"Expected an arm64 iPhone executable, found {archs}")
               for name in ("libSDL3.dylib", "libshaderc.dylib", "patchjna_agent.jar"):
                   if not any(item.endswith("/" + name) for item in files):
                       raise SystemExit(f"Missing package component: {name}")
@@ -126,6 +144,9 @@ jobs:
               "app_version": metadata.get("CFBundleShortVersionString"),
               "air_source_commit": os.environ["AIR_SOURCE"],
               "recipe_commit": os.environ["GITHUB_SHA"],
+              "build_host_pool": os.environ["HOST_POOL"],
+              "build_host_arch": os.environ.get("RUNNER_ARCH"),
+              "app_archs": archs,
               "maintenance_patch_sha256": hashlib.sha256(Path("maintenance/issue-fixes-v2.patch").read_bytes()).hexdigest(),
               "mobile_patch_sha256": hashlib.sha256(Path("mobile-controls/mobile-v1.patch").read_bytes()).hexdigest(),
               "run_id": os.environ["GITHUB_RUN_ID"], "sha256": digest,
@@ -136,7 +157,7 @@ jobs:
       - name: Upload IPA and provenance
         uses: actions/upload-artifact@v4
         with:
-          name: minecraft-26.4-ios-maintenance-v2
+          name: minecraft-26.4-ios-maintenance-v2-${{ matrix.label }}
           path: output/
           if-no-files-found: error
           compression-level: 0
