@@ -3,7 +3,7 @@ name: Minecraft 26.4 iOS mobile maintenance
 on:
   push:
     branches: [minecraft-26.4-ios]
-    paths: ['.github/workflows/minecraft-26.4-ios.yml', 'compatibility/**', 'mobile-controls/**']
+    paths: ['.github/workflows/minecraft-26.4-ios.yml', 'compatibility/**', 'mobile-controls/**', 'maintenance/**']
   workflow_dispatch:
 
 permissions:
@@ -82,6 +82,9 @@ jobs:
           git apply ../mobile-controls/mobile-v1.patch
           git apply --check ../maintenance/issue-fixes-v2.patch
           git apply ../maintenance/issue-fixes-v2.patch
+          git apply --check ../maintenance/download-ui-v3.patch
+          git apply ../maintenance/download-ui-v3.patch
+          python3 scripts/mobile_controls/verify_download_ui_v3.py .
           python3 scripts/mobile_controls/verify_issue_fixes.py .
           python3 scripts/mobile_controls/verify_mobile.py .
           python3 scripts/mobile_controls/test_air_touch_cancel.py Natives/SurfaceViewController.m
@@ -113,7 +116,7 @@ jobs:
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-Minecraft-26.4-maintenance-v2.ipa")
+          artifact = Path("output/Air-Minecraft-26.4-maintenance-v3.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
               files = ipa.namelist()
@@ -148,6 +151,7 @@ jobs:
               "build_host_arch": os.environ.get("RUNNER_ARCH"),
               "app_archs": archs,
               "maintenance_patch_sha256": hashlib.sha256(Path("maintenance/issue-fixes-v2.patch").read_bytes()).hexdigest(),
+              "download_ui_patch_sha256": hashlib.sha256(Path("maintenance/download-ui-v3.patch").read_bytes()).hexdigest(),
               "mobile_patch_sha256": hashlib.sha256(Path("mobile-controls/mobile-v1.patch").read_bytes()).hexdigest(),
               "run_id": os.environ["GITHUB_RUN_ID"], "sha256": digest,
               "verified": "built and inspected; no iPhone gameplay test"
@@ -157,7 +161,7 @@ jobs:
       - name: Upload IPA and provenance
         uses: actions/upload-artifact@v4
         with:
-          name: minecraft-26.4-ios-maintenance-v2-${{ matrix.label }}
+          name: minecraft-26.4-ios-maintenance-v3-${{ matrix.label }}
           path: output/
           if-no-files-found: error
           compression-level: 0
