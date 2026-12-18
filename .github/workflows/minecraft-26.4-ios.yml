@@ -1,9 +1,9 @@
-name: Minecraft 26.4 iOS test build
+name: Minecraft 26.4 iOS mobile controls test
 
 on:
   push:
     branches: [minecraft-26.4-ios]
-    paths: ['.github/workflows/minecraft-26.4-ios.yml', 'compatibility/**']
+    paths: ['.github/workflows/minecraft-26.4-ios.yml', 'compatibility/**', 'mobile-controls/**']
   workflow_dispatch:
 
 permissions:
@@ -62,6 +62,22 @@ jobs:
           test "$(git rev-parse HEAD)" = "$AIR_SOURCE"
           python3 scripts/verify_264_spv_shim.py
 
+      - name: Apply and test the mobile changes
+        working-directory: air-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --check ../mobile-controls/mobile-v1.patch
+          git apply ../mobile-controls/mobile-v1.patch
+          python3 scripts/mobile_controls/verify_mobile.py .
+          python3 scripts/mobile_controls/test_air_touch_cancel.py Natives/SurfaceViewController.m
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          python3 scripts/mobile_controls/presets.py "$temp"
+          for preset in crosshair-joystick-v1.json crosshair-dpad-v1.json; do
+            cmp "$temp/$preset" "Natives/resources/controlmap/$preset"
+          done
+
       - name: Compile a new IPA from source
         working-directory: air-src
         shell: bash
@@ -83,7 +99,7 @@ jobs:
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-Minecraft-26.4-test.ipa")
+          artifact = Path("output/Air-Minecraft-26.4-mobile-v1.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
               files = ipa.namelist()
@@ -95,6 +111,11 @@ jobs:
               for name in ("libSDL3.dylib", "libshaderc.dylib", "patchjna_agent.jar"):
                   if not any(item.endswith("/" + name) for item in files):
                       raise SystemExit(f"Missing package component: {name}")
+              for preset in ("crosshair-joystick-v1.json", "crosshair-dpad-v1.json"):
+                  path = plist_path.rsplit("/", 1)[0] + "/controlmap/" + preset
+                  expected = Path("air-src/Natives/resources/controlmap", preset).read_bytes()
+                  if ipa.read(path) != expected:
+                      raise SystemExit(f"Unexpected packaged preset: {preset}")
           with artifact.open("rb") as file:
               digest = hashlib.file_digest(file, "sha256").hexdigest()
           Path("output/build-provenance.json").write_text(json.dumps({
@@ -102,6 +123,7 @@ jobs:
               "app_version": metadata.get("CFBundleShortVersionString"),
               "air_source_commit": os.environ["AIR_SOURCE"],
               "recipe_commit": os.environ["GITHUB_SHA"],
+              "mobile_patch_sha256": hashlib.sha256(Path("mobile-controls/mobile-v1.patch").read_bytes()).hexdigest(),
               "run_id": os.environ["GITHUB_RUN_ID"], "sha256": digest,
               "verified": "built and inspected; no iPhone gameplay test"
           }, indent=2) + "\n")
@@ -110,7 +132,7 @@ jobs:
       - name: Upload IPA and provenance
         uses: actions/upload-artifact@v4
         with:
-          name: minecraft-26.4-ios-test
+          name: minecraft-26.4-ios-mobile-v1
           path: output/
           if-no-files-found: error
           compression-level: 0
