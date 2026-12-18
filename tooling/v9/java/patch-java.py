@@ -53,7 +53,13 @@ before('    ame99_installAppKitMenuStubs();','''    // Validate before gJvmUsedI
 # Upstream logs the entire user-supplied argument (possibly private options).
 old = 'NSLog(@"[JavaLauncher] Added custom JVM flag: %s", argv[*argc]);'
 if text.count(old) != 1: raise SystemExit("custom flag log anchor changed")
-text = text.replace(old, '''if ([flagStr hasPrefix:@"-javaagent:"]) NSLog(@"[JavaLauncher] Added custom Java agent");
-        else ''' + old)
+# The native target wraps NSLog in a statement macro. Keep both arms
+# explicitly braced so expanding that macro cannot detach an else.
+redacted = '''if ([flagStr hasPrefix:@"-javaagent:"]) {
+            NSLog(@"[JavaLauncher] Added custom Java agent");
+        } else {
+            ''' + old + '''
+        }'''
+text = text.replace(old, redacted)
 shutil.copyfile(Path(__file__).with_name("AirJvmPreflight.h"), src / "AirJvmPreflight.h")
 path.write_text(text)
