@@ -1,0 +1,67 @@
+name: Air Java-only compatibility test
+
+on:
+  push:
+    branches: [minecraft-26.4-ios]
+    paths: ['.github/workflows/air-java-compat.yml', 'tooling/DesktopMenuGuard.java']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 25 for the desktop menu guard
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Build and verify the desktop menu guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          mkdir -p output
+          out="$PWD/output/air-desktop-menu-guard.jar"
+          printf 'Premain-Class: air.compat.DesktopMenuGuard\n' > "$temp/manifest"
+          javac --release 25 -d "$temp/agent" tooling/DesktopMenuGuard.java
+          jar --create --file "$out" --manifest "$temp/manifest" -C "$temp/agent" .
+          cat > "$temp/MacosUtil.java" <<'JAVA'
+          package com.mojang.blaze3d.platform;
+          public class MacosUtil {
+              static int calls;
+              static void disableCloseWindowMenuItem() { calls += 1; }
+              static void setCtrlClickEmulatesRightClick(boolean value) { calls += 2; }
+              static void setFullscreenMenuVisibility(boolean value) { calls += 4; }
+              static void disableCloseWindowMenuItem(int value) { calls += value; }
+              public static void main(String[] args) {
+                  disableCloseWindowMenuItem();
+                  setCtrlClickEmulatesRightClick(true);
+                  setFullscreenMenuVisibility(true);
+                  disableCloseWindowMenuItem(16);
+                  if (calls != Integer.parseInt(args[0])) throw new AssertionError(calls);
+              }
+          }
+          JAVA
+          javac -d "$temp/test" "$temp/MacosUtil.java"
+          target=com.mojang.blaze3d.platform.MacosUtil
+          java -Xverify:all -cp "$temp/test" "$target" 23
+          java -Xverify:all "-javaagent:$out=desktop" -cp "$temp/test" "$target" 23
+          java -Xverify:all "-javaagent:$out=ios" -cp "$temp/test" "$target" 16
+
+      - name: Upload tested Java patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: air-desktop-menu-guard-test
+          path: output/air-desktop-menu-guard.jar
+          if-no-files-found: error
+          retention-days: 7
