@@ -1,0 +1,447 @@
+diff --git a/Natives/input/KeyboardInput.m b/Natives/input/KeyboardInput.m
+index b50c2ea..e1c8406 100644
+--- a/Natives/input/KeyboardInput.m
++++ b/Natives/input/KeyboardInput.m
+@@ -148,7 +148,7 @@ int keycodeTable[UIKeyboardHIDUsageKeyboardRightGUI+1];
+             }
+         }
+ 
+-        CallbackBridge_nativeSendKey(keycode, 0 /* scancode */, isDown, modifiers);
++        modifiers = CallbackBridge_nativeSendHardwareKey(keycode, 0 /* scancode */, isDown, modifiers);
+ 
+         // 关键修复 2：显式同步 MC 1.21.9+ 内部的 modifier 缓存。
+         // 即便某些版本 MC 不使用 setModifiers，调用也是安全的（旧版本无此方法
+diff --git a/Natives/input_bridge_v3.m b/Natives/input_bridge_v3.m
+index 9c10d99..6fafcda 100644
+--- a/Natives/input_bridge_v3.m
++++ b/Natives/input_bridge_v3.m
+@@ -134,6 +134,24 @@ typedef bool SDL_ShowCursor_func(void);
+ static SDL_PushEvent_func     *pSDL_PushEvent     = NULL;
+ static SDL_GetWindowID_func   *pSDL_GetWindowID   = NULL;
+ static SDL_GetModState_func   *pSDL_GetModState   = NULL;   // Task83
++// Synthetic SDL mouse events have no modifier member. Minecraft 26.3 queries
++// SDL_GetModState when dispatching the button, on a different thread from UIKit.
++// Keep left/right Shift separate for UIKit and the launcher's on-screen controls.
++static _Atomic unsigned int bridgeShiftKeys;
++
++unsigned short CallbackBridge_sdlHeldShift(void) {
++    unsigned int keys = atomic_load(&bridgeShiftKeys);
++    return (unsigned short)((keys | (keys >> 2)) & 3);  // SDL_KMOD_LSHIFT / RSHIFT
++}
++
++static void updateBridgeShift(int key, int action, bool hardware) {
++    unsigned int bit = key == GLFW_KEY_LEFT_SHIFT ? 1u : key == GLFW_KEY_RIGHT_SHIFT ? 2u : 0u;
++    if (!bit) return;
++    if (hardware) bit <<= 2;
++    if (action) atomic_fetch_or(&bridgeShiftKeys, bit);
++    else atomic_fetch_and(&bridgeShiftKeys, ~bit);
++}
++
+ static void *g_sdlWindow = NULL;  // The real SDL3 window pointer
+ 
+ // ★ [BT-MOUSE-DIAG] 暴露 SDL 窗口指针（原 g_sdlWindow 为 static），供 SurfaceViewController
+@@ -155,6 +173,7 @@ static void initSDLEventFuncs(void) {
+ static void ame104_armAfkHeartbeat(void);  // Task104：AFK 心跳（前向声明，实现见 pushSDLMouseWheel 之后）
+ 
+ void Amethyst_SetSDLWindow(void *window) {
++    if (g_sdlWindow != window) atomic_store(&bridgeShiftKeys, 0);
+     g_sdlWindow = window;
+     // Re-init in case libSDL3.dylib wasn't loaded at JNI_OnLoad time
+     initSDLEventFuncs();
+@@ -190,17 +209,16 @@ static void pushSDLMouseMotion(float x, float y, float xrel, float yrel) {
+ // sdlButton: 1=left, 2=middle, 3=right (SDL convention)
+ static void pushSDLMouseButton(uint8_t sdlButton, bool down, float x, float y) {
+     if (!pSDL_PushEvent || !g_sdlWindow) return;
+-    SDL3_MouseButtonEvent ev;
+-    memset(&ev, 0, sizeof(ev));
+-    ev.type = down ? SDL3_EVENT_MOUSE_BUTTON_DOWN : SDL3_EVENT_MOUSE_BUTTON_UP;
+-    ev.windowID = getSDLWindowID();
+-    ev.which = 0;
+-    ev.button = sdlButton;
+-    ev.down = down;
+-    ev.clicks = 1;
+-    ev.x = x;
+-    ev.y = y;
+-    pSDL_PushEvent((void*)&ev);
++    union { SDL3_Event full; SDL3_MouseButtonEvent button; } event = {0};
++    SDL3_MouseButtonEvent *ev = &event.button;
++    ev->type = down ? SDL3_EVENT_MOUSE_BUTTON_DOWN : SDL3_EVENT_MOUSE_BUTTON_UP;
++    ev->windowID = getSDLWindowID();
++    ev->button = sdlButton;
++    ev->down = down;
++    ev->clicks = 1;
++    ev->x = x;
++    ev->y = y;
++    pSDL_PushEvent(&event);
+ }
+ 
+ // Task 53（输入修复）：SDL3 键事件的 key 字段（SDL_Keycode）。MC/RenderPearl
+@@ -236,17 +254,15 @@ static uint32_t ame53_keycode_from_scancode(SDL3_Scancode sc) {
+ // Push a keyboard event into SDL's event queue
+ static void pushSDLKeyboardEvent(SDL3_Scancode scancode, bool down) {
+     if (!pSDL_PushEvent || !g_sdlWindow) return;
+-    SDL3_KeyboardEvent ev;
+-    memset(&ev, 0, sizeof(ev));
+-    ev.type = down ? SDL3_EVENT_KEY_DOWN : SDL3_EVENT_KEY_UP;
+-    ev.windowID = getSDLWindowID();
+-    ev.which = 0;
+-    ev.scancode = scancode;
+-    ev.key = ame53_keycode_from_scancode(scancode);   // Task53: 补 key sym
+-    ev.mod = 0;
+-    ev.down = down;
+-    ev.repeat = false;
+-    pSDL_PushEvent((void*)&ev);
++    union { SDL3_Event full; SDL3_KeyboardEvent key; } event = {0};
++    SDL3_KeyboardEvent *ev = &event.key;
++    ev->type = down ? SDL3_EVENT_KEY_DOWN : SDL3_EVENT_KEY_UP;
++    ev->windowID = getSDLWindowID();
++    ev->scancode = scancode;
++    ev->key = ame53_keycode_from_scancode(scancode);
++    ev->mod = (pSDL_GetModState ? pSDL_GetModState() : 0) | CallbackBridge_sdlHeldShift();
++    ev->down = down;
++    pSDL_PushEvent(&event);
+ }
+ 
+ // ============================================================================
+@@ -1295,6 +1311,7 @@ JNIEXPORT jboolean JNICALL Java_org_lwjgl_glfw_CallbackBridge_nativeIsGrabbing(J
+ }
+ 
+ void CallbackBridge_nativeSetInputReady(BOOL inputReady) {
++    if (!inputReady) atomic_store(&bridgeShiftKeys, 0);
+     isInputReady = inputReady;
+     if (inputReady) {
+         if (GLFW_invoke_FramebufferSize) {
+@@ -1608,10 +1625,6 @@ char getKeyModifiers(int key, int action) {
+     static char currMods;
+     char mod;
+     switch (key) {
+-        case GLFW_KEY_LEFT_SHIFT:
+-        case GLFW_KEY_RIGHT_SHIFT:
+-            mod = GLFW_MOD_SHIFT;
+-            break;
+         case GLFW_KEY_LEFT_CONTROL:
+         case GLFW_KEY_RIGHT_CONTROL:
+             mod = GLFW_MOD_CONTROL;
+@@ -1631,14 +1644,14 @@ char getKeyModifiers(int key, int action) {
+             mod = GLFW_MOD_NUM_LOCK;
+             break;
+         default:
+-            return currMods;
++            return currMods | (CallbackBridge_sdlHeldShift() ? GLFW_MOD_SHIFT : 0);
+     }
+     if (action) {
+         currMods |= mod;
+     } else {
+         currMods &= ~mod;
+     }
+-    return currMods;
++    return currMods | (CallbackBridge_sdlHeldShift() ? GLFW_MOD_SHIFT : 0);
+ }
+ 
+ // ★ [GLFW-FLOW] #106「外接键盘任按一键即闪退」——keyDownBuffer 的 NULL/越界兜底。
+@@ -1687,7 +1700,14 @@ static jbyte* ame106_tryResolveKeyDownBuffer(void) {
+     return keyDownBuffer;
+ }
+ 
+-void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
++static int sendKeyWithSource(int key, int scancode, int action, int mods, bool hardware) {
++    // UIKit can supply an explicit mask; it is not a substitute for tracking
++    // modifier edges for a later mouse event (which usually supplies no mask).
++    if ((GLFW_invoke_Key && isInputReady) || (!GLFW_invoke_Key && g_sdlWindow && pSDL_PushEvent)) {
++        updateBridgeShift(key, action, hardware);
++    }
++    if (key == GLFW_KEY_LEFT_SHIFT || key == GLFW_KEY_RIGHT_SHIFT) mods &= ~GLFW_MOD_SHIFT;
++    int eventMods = mods | (CallbackBridge_sdlHeldShift() ? GLFW_MOD_SHIFT : 0);
+     static int keySendCount = 0;
+     keySendCount++;
+     if (keySendCount <= 10 || keySendCount % 50 == 0) {
+@@ -1722,13 +1742,13 @@ void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
+             }
+         }
+         if (mods == 0) {
+-            mods = getKeyModifiers(key, action);
++            eventMods = getKeyModifiers(key, action);
+         }
+ 
+         if (isUseStackQueueCall) {
+-            sendData(EVENT_TYPE_KEY, key, scancode, action, mods);
++            sendData(EVENT_TYPE_KEY, key, scancode, action, eventMods);
+         } else {
+-            GLFW_invoke_Key((void*) showingWindow, key, scancode, action, mods);
++            GLFW_invoke_Key((void*) showingWindow, key, scancode, action, eventMods);
+         }
+     }
+ 
+@@ -1742,10 +1762,19 @@ void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
+ 
+     // On macOS, Minecraft expects the Command key
+     if (key == GLFW_KEY_LEFT_CONTROL) {
+-        CallbackBridge_nativeSendKey(GLFW_KEY_LEFT_SUPER, 0, action, mods);
++        sendKeyWithSource(GLFW_KEY_LEFT_SUPER, 0, action, eventMods, hardware);
+     } else if (key == GLFW_KEY_RIGHT_CONTROL) {
+-        CallbackBridge_nativeSendKey(GLFW_KEY_RIGHT_SUPER, 0, action, mods);
++        sendKeyWithSource(GLFW_KEY_RIGHT_SUPER, 0, action, eventMods, hardware);
+     }
++    return eventMods;
++}
++
++void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
++    sendKeyWithSource(key, scancode, action, mods, false);
++}
++
++int CallbackBridge_nativeSendHardwareKey(int key, int scancode, int action, int mods) {
++    return sendKeyWithSource(key, scancode, action, mods, true);
+ }
+ 
+ void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
+@@ -1755,6 +1784,8 @@ void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
+         } else if (GLFW_invoke_MouseButton) {
+             if (mods == 0) {
+                 mods = getKeyModifiers(0, action);
++            } else if (CallbackBridge_sdlHeldShift()) {
++                mods |= GLFW_MOD_SHIFT;
+             }
+ 
+             if (isUseStackQueueCall) {
+@@ -1815,6 +1846,8 @@ JNIEXPORT void JNICALL Java_org_lwjgl_glfw_GLFW_nglfwSetShowingWindow(JNIEnv* en
+ }
+ 
+ void CallbackBridge_pauseGameIfNeed() {
++    // UIKit need not deliver key-up after moving the game to the background.
++    atomic_store(&bridgeShiftKeys, 0);
+     if (isGrabbing) {
+         CallbackBridge_nativeSendKey(GLFW_KEY_ESCAPE, 0, 1, 0);
+         CallbackBridge_nativeSendKey(GLFW_KEY_ESCAPE, 0, 0, 0);
+diff --git a/Natives/sdl3_hook.m b/Natives/sdl3_hook.m
+index a62ff87..e3fc1d5 100644
+--- a/Natives/sdl3_hook.m
++++ b/Natives/sdl3_hook.m
+@@ -79,6 +79,7 @@ typedef bool (*ame_fn_SDL_HideWindow)(void *window);
+ typedef bool (*ame_fn_SDL_SetWindowPosition)(void *window, int x, int y);
+ typedef bool (*ame_fn_SDL_SetWindowFullscreen)(void *window, bool fullscreen);
+ typedef const bool *(*ame_fn_SDL_GetKeyboardState)(int *numkeys);
++typedef uint16_t (*ame_fn_SDL_GetModState)(void);
+ typedef bool (*ame_fn_SDL_GetWindowSize)(void *window, int *w, int *h);
+ typedef long long (*ame_fn_SDL_GetNumberProperty)(uint32_t props, const char *name,
+                                                   long long default_value);
+@@ -135,6 +136,7 @@ static ame_fn_SDL_HideWindow ame_real_HideWindow = NULL;
+ static ame_fn_SDL_SetWindowPosition ame_real_SetWindowPosition = NULL;
+ static ame_fn_SDL_SetWindowFullscreen ame_real_SetWindowFullscreen = NULL;
+ static ame_fn_SDL_GetKeyboardState ame_real_GetKeyboardState = NULL;
++static _Atomic(ame_fn_SDL_GetModState) ame_real_GetModState = NULL;
+ static ame_fn_SDL_GetWindowSize ame_real_GetWindowSize = NULL;
+ static ame_fn_SDL_GetNumberProperty ame_real_GetNumberProperty = NULL;
+ static ame_fn_SDL_LoadFunction ame_real_LoadFunction = NULL;
+@@ -1367,6 +1369,18 @@ static bool ame_SDL_SetWindowFullscreen(void *window, bool fullscreen) {
+     return r;
+ }
+ 
++// Merge launcher-held Shift into the game's query without writing SDL's own
++// state (e.g. physical Ctrl, Caps Lock, or a separately held physical Shift).
++static uint16_t ame_SDL_GetModState(void) {
++    return atomic_load(&ame_real_GetModState)() | CallbackBridge_sdlHeldShift();
++}
++
++static void *ame_wrapGetModState(void *real) {
++    if (!real || real == (void *)ame_SDL_GetModState) return real;
++    atomic_store(&ame_real_GetModState, (ame_fn_SDL_GetModState)real);
++    return (void *)ame_SDL_GetModState;
++}
++
+ static const bool *ame_SDL_GetKeyboardState(int *numkeys) {
+     const bool *r = ame_real_GetKeyboardState ? ame_real_GetKeyboardState(numkeys) : NULL;
+     return r;
+@@ -1392,6 +1406,8 @@ static void ame_maybeWrapWindowHook(const char *name, void **out) {
+         if (ame_real_SetWindowFullscreen == NULL)
+             ame_real_SetWindowFullscreen = (ame_fn_SDL_SetWindowFullscreen)*out;
+         *out = (void *)ame_SDL_SetWindowFullscreen;
++    } else if (strcmp(name, "SDL_GetModState") == 0) {
++        *out = ame_wrapGetModState(*out);
+     } else if (strcmp(name, "SDL_GetKeyboardState") == 0) {
+         if (ame_real_GetKeyboardState == NULL)
+             ame_real_GetKeyboardState = (ame_fn_SDL_GetKeyboardState)*out;
+@@ -3405,6 +3421,9 @@ static void *amethyst_sdl3_hook_resolve_impl(void *handle, const char *name) {
+         NSDebugLog(@"[SDLHook] hooked SDL_SetWindowFullscreen");
+         return (void *)ame_SDL_SetWindowFullscreen;
+     }
++    if (strcmp(name, "SDL_GetModState") == 0) {
++        return ame_wrapGetModState(amethyst_orig_dlsym(handle, name));
++    }
+     if (strcmp(name, "SDL_GetKeyboardState") == 0) {
+         if (ame_real_GetKeyboardState == NULL) {
+             ame_real_GetKeyboardState =
+diff --git a/Natives/utils.h b/Natives/utils.h
+index baacb43..c080c55 100644
+--- a/Natives/utils.h
++++ b/Natives/utils.h
+@@ -474,6 +474,8 @@ BOOL CallbackBridge_nativeSendChar(jchar codepoint /* jint codepoint */);
+ BOOL CallbackBridge_nativeSendCharMods(jchar codepoint, int mods);
+ void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y);
+ void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods);
++int CallbackBridge_nativeSendHardwareKey(int key, int scancode, int action, int mods);
++unsigned short CallbackBridge_sdlHeldShift(void);
+ // Task83：控件按钮键盘打字——按下时按 US ANSI 布局补发一个字符事件
+ // （MC 1.13+ 聊天框只认 charTyped/text-input，纯 key 事件不进文本）。
+ // 仅由按钮路径调用（SurfaceViewController executebtn），硬件键盘不走这里。
+diff --git a/scripts/mobile_controls/test_shift_click.py b/scripts/mobile_controls/test_shift_click.py
+new file mode 100644
+index 0000000..0fdd390
+--- /dev/null
++++ b/scripts/mobile_controls/test_shift_click.py
+@@ -0,0 +1,156 @@
++#!/usr/bin/env python3
++"""Replay Shift and primary-click through the checked-out bridge's C callbacks.
++Python 3 + a C11 compiler; no downloads, SDL runtime, Minecraft or Apple SDK needed.
++Usage: python3 test_shift_click.py [checkout]
++Both original and corrected trees are checked against the SAME expected behavior.
++"""
++import argparse
++import os
++from pathlib import Path
++import re
++import subprocess
++import tempfile
++
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument("checkout", type=Path, nargs="?", default=Path(__file__).resolve().parents[2])
++native = parser.parse_args().checkout / "Natives"
++bridge = (native / "input_bridge_v3.m").read_text()
++sdl = (native / "sdl3_hook.m").read_text()
++keyboard = (native / "input/KeyboardInput.m").read_text()
++
++def fn(src, name):
++    """Extract whole source functions, with a top-level closing brace."""
++    m = re.search(r"^(?:static )?(?:[\w ]+?\s+\**)" + name + r"\([^\n]*?\) \{.*?^\}", src, re.M | re.S)
++    if not m:
++        raise AssertionError("Could not locate function " + name)
++    return m.group(0) + "\n"
++
++def decl(src, token):
++    return next(line + "\n" for line in src.splitlines() if line.startswith("static ") and token in line and line.endswith(";"))
++
++hw = re.search(r'(CallbackBridge_nativeSend\w*Key)\(keycode, 0 /\* scancode \*/, isDown, modifiers\)', keyboard)[1]
++c = r"""
++#include <stdint.h>
++#include <stdbool.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <string.h>
++#include "glfw_keycodes.h"
++#define NSLog(...) ((void)0)
++typedef bool BOOL;
++#define YES true
++#define NO false
++typedef signed char jbyte;
++#define AME_KEYDOWN_BUFFER_LEN 317
++static jbyte heldKeys[317], *keyDownBuffer=heldKeys;
++static void ame106_tryResolveKeyDownBuffer(void){}
++static int wm, cursorX, cursorY, isInputReady=1, isUseStackQueueCall=0, isGrabbing=0;
++static void *g_sdlWindow=&wm, *showingWindow=&wm;
++static int getSDLWindowID(void){return 1;}
++static int keyMods=-1, mouseMods=-1, sdlMods=-1, sdlMouseEvents=0;
++static void keySink(void*w,int k,int s,int a,int m){keyMods=m;}
++static void mouseSink(void*w,int b,int a,int m){mouseMods=m;}
++static void (*GLFW_invoke_Key)(void*,int,int,int,int)=keySink;
++static void (*GLFW_invoke_MouseButton)(void*,int,int,int)=mouseSink;
++enum{EVENT_TYPE_KEY=1,EVENT_TYPE_MOUSE_BUTTON};
++static void sendData(int type,int i1,int i2,int i3,int i4){
++ if(type==EVENT_TYPE_MOUSE_BUTTON)mouseMods=i3;else if(type==EVENT_TYPE_KEY)keyMods=i4;
++}
++void CallbackBridge_nativeSendKey(int key,int scancode,int action,int mods);
++typedef uint16_t (*ame_fn_SDL_GetModState)(void);
++static uint16_t physical;
++static uint16_t nativeGetModState(void){return physical;}
++static ame_fn_SDL_GetModState pSDL_GetModState=nativeGetModState, gameGetModState=nativeGetModState;
++"""
++c += bridge[bridge.index("#define SDL3_EVENT_KEY_DOWN"):bridge.index("typedef bool SDL_PushEvent_func")]
++c += r"""
++static bool sdlSink(void*p){
++ uint32_t type; memcpy(&type,p,sizeof(type));
++ if(type==SDL3_EVENT_KEY_DOWN||type==SDL3_EVENT_KEY_UP) sdlMods=((SDL3_KeyboardEvent*)p)->mod;
++ if(type==SDL3_EVENT_MOUSE_BUTTON_DOWN && ((SDL3_MouseButtonEvent*)p)->button==1) sdlMouseEvents++;
++ return true;
++}
++static bool (*pSDL_PushEvent)(void*)=sdlSink;
++"""
++if "static _Atomic unsigned int bridgeShiftKeys;" in bridge:
++    c += decl(bridge, "bridgeShiftKeys")
++    c += fn(bridge, "CallbackBridge_sdlHeldShift") + fn(bridge, "updateBridgeShift")
++has_wrapper = "static void *ame_wrapGetModState(" in sdl
++if has_wrapper:
++    c += decl(sdl, "ame_real_GetModState")
++    c += fn(sdl, "ame_SDL_GetModState") + fn(sdl, "ame_wrapGetModState")
++    # The handler is resolved by both lookup routes in the actual launcher.
++    assert '*out = ame_wrapGetModState(*out);' in sdl
++    assert 'return ame_wrapGetModState(amethyst_orig_dlsym(handle, name));' in sdl
++for name in ["ame53_keycode_from_scancode", "glfwKeyToSDLScancode", "glfwButtonToSDLButton",
++             "pushSDLKeyboardEvent", "pushSDLMouseButton", "getKeyModifiers"]:
++    c += fn(bridge, name)
++if "static int sendKeyWithSource(" in bridge:
++    c += fn(bridge, "sendKeyWithSource")
++c += fn(bridge, "CallbackBridge_nativeSendKey") + fn(bridge, "CallbackBridge_nativeSendMouseButton")
++if hw != "CallbackBridge_nativeSendKey":
++    c += fn(bridge, hw)
++c += fn(bridge, "CallbackBridge_pauseGameIfNeed")
++c += "#define HAVE_WRAPPER %d\n#define HW(k,a,m) %s(k,0,a,m)\n" % (has_wrapper, hw)
++c += r"""
++#define TOUCH(k,a,m) CallbackBridge_nativeSendKey(k,0,a,m)
++static unsigned checks, failures;
++static void check(const char *msg,int actual,int expected){
++ checks++;if(actual!=expected){printf("FAIL %s: got %d expected %d\n",msg,actual,expected);failures++;}
++}
++static int click(int mods){
++ mouseMods=-1;CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT,1,mods);return mouseMods;
++}
++int main(void){
++ int l=GLFW_KEY_LEFT_SHIFT,r=GLFW_KEY_RIGHT_SHIFT,S=GLFW_MOD_SHIFT,A=GLFW_MOD_ALT;
++ for(int queued=0;queued<2;queued++){
++  isUseStackQueueCall=queued;
++  printf("[%s]\n",queued?"GLFW queued":"GLFW direct");
++  check("plain click",click(0),0);
++  HW(l,1,S);check("UIKit explicit Shift",keyMods,S);
++  check("UIKit Shift + mouse",click(0),S);
++  check("independent explicit click modifier",click(A),A|S);
++  HW(l,0,0);check("released Shift",click(0),0);
++  for(int reverse=0;reverse<2;reverse++){
++   int a=reverse?r:l,b=reverse?l:r;
++   TOUCH(a,1,0);TOUCH(a,2,0);TOUCH(b,1,0);TOUCH(a,0,0);
++   check("opposite Shift held",click(0),S);
++   TOUCH(b,0,0);check("both released",click(0),0);
++  }
++  TOUCH(l,1,0);HW(l,1,S);HW(l,0,0);
++  check("physical release while same-side virtual Shift held",click(0),S);
++  TOUCH(l,0,0);check("two sources released",click(0),0);
++  HW(l,1,S|A);check("explicit Alt survives on key event",keyMods,S|A);
++  HW(l,0,0);TOUCH(GLFW_KEY_LEFT_ALT,1,0);check("legacy Alt survives",click(0),A);
++  TOUCH(GLFW_KEY_LEFT_ALT,0,0);
++ }
++ puts("[SDL keyboard events + game-facing modifier query]");
++ GLFW_invoke_Key=NULL; GLFW_invoke_MouseButton=NULL; isInputReady=0;
++#if HAVE_WRAPPER
++ check("absent native getter stays absent",ame_wrapGetModState(NULL)==NULL,1);
++ gameGetModState=(ame_fn_SDL_GetModState)ame_wrapGetModState((void*)nativeGetModState);
++ check("already wrapped pointer remains callable",ame_wrapGetModState((void*)gameGetModState)==(void*)gameGetModState,1);
++#endif
++ physical=0x40; // existing physical LCtrl, native SDL ABI (not GLFW bit 2)
++ TOUCH(l,1,0);check("SDL LShift key-down + native Ctrl",sdlMods,0x41);
++ click(0);check("SDL primary mouse queued",sdlMouseEvents,1);
++ check("SDL modifier query on mouse dispatch",gameGetModState(),0x41);
++ TOUCH(r,1,0);check("SDL both shifts + native Ctrl",sdlMods,0x43);
++ TOUCH(l,0,0);check("SDL L release leaves R",gameGetModState(),0x42);
++ TOUCH(r,0,0);check("SDL Ctrl survives last shift release",gameGetModState(),0x40);
++ physical=1;TOUCH(l,1,0);TOUCH(l,0,0);
++ check("release must not clear SDL's own physical Shift",gameGetModState(),1);
++ physical=0;HW(l,1,S);TOUCH(l,1,0);HW(l,0,0);
++ check("SDL mixed sources same side",gameGetModState(),1);
++ TOUCH(l,0,0);check("SDL all released",gameGetModState(),0);
++ TOUCH(l,1,0);CallbackBridge_pauseGameIfNeed();check("background clears bridge Shift",gameGetModState(),0);
++ printf("%u checks, %u failures\n",checks,failures);
++ return failures!=0;
++}
++"""
++with tempfile.TemporaryDirectory() as tmp:
++    path = Path(tmp)
++    (path / "bridge.c").write_text(c)
++    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Werror=implicit-function-declaration",
++                    "-I", str(native.resolve()), str(path/"bridge.c"), "-o", str(path/"check")], check=True)
++    raise SystemExit(subprocess.run([str(path/"check")]).returncode)
