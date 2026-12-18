@@ -333,9 +333,9 @@ new file mode 100644
 +#include <stdlib.h>
 +#include <string.h>
 +#include <sys/stat.h>
++#include <unistd.h>
 +#if defined(__linux__)
 +#include <fcntl.h>
-+#include <unistd.h>
 +#endif
 +
 +// Keep staging on the target volume. The additional "payload" directory below the
