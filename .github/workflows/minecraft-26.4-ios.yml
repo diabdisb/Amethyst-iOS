@@ -183,6 +183,78 @@ jobs:
           bash -n tooling/build-ios-jna.sh
           bash tooling/build-ios-jna.sh "$PWD/air-src/Natives/resources/Frameworks/libairjnidispatch513.dylib" "$PWD/air-src/Natives/resources/ThirdPartyNotices"
 
+      - name: Scope compatibility to resolved Vanilla and Fabric targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp tooling/AirCompat264.h air-src/Natives/AirCompat264.h
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace_one(data, old, new):
+              if data.count(old) != 1:
+                  raise SystemExit("Expected one source anchor: " + old)
+              return data.replace(old, new)
+          download = Path("air-src/Natives/MinecraftResourceDownloadTask.m")
+          data = '#import "AirCompat264.h"\n' + download.read_text()
+          anchor = '        if (self.metadata[@"inheritsFrom"]) {'
+          data = replace_one(data, anchor, '        [self.metadata removeObjectForKey:AirCompat264FabricMarker];\n' + anchor)
+          anchor = '                [MinecraftResourceUtils processVersion:self.metadata inheritsFrom:inheritsFromDict];'
+          data = replace_one(data, anchor,
+              '                NSString *airFabBase = AirCompat264FabricBase(self.metadata, inheritsFromDict);\n'
+              '                [inheritsFromDict removeObjectForKey:AirCompat264FabricMarker];\n' + anchor +
+              '\n                if (airFabBase) inheritsFromDict[AirCompat264FabricMarker] = airFabBase;')
+          download.write_text(data)
+          launcher = Path("air-src/Natives/JavaLauncher.m")
+          data = '#import "AirCompat264.h"\n' + launcher.read_text()
+          old = '''    // Use the packaged JNA 5.13 ABI only for vanilla 26.4 point releases.
+              // The unique name prevents older or modded profiles from loading this ABI implicitly.
+              if ([launchTarget isKindOfClass:NSDictionary.class]) {
+                  NSString *jnaVersionId = [launchTarget[@"id"] description];
+                  if (jnaVersionId.length > 0 &&
+                      [jnaVersionId rangeOfString:@"^26[.]4([.][0-9]+)?$" options:NSRegularExpressionSearch].location != NSNotFound) {'''
+          new = '''    // Match the resolved vanilla base, not an arbitrary custom profile name.
+              if ([launchTarget isKindOfClass:NSDictionary.class]) {
+                  NSString *jnaVersionId = AirCompat264BaseForLaunch(launchTarget);
+                  NSUInteger jnaCount = 0;
+                  BOOL jnaMismatch = NO;
+                  for (NSDictionary *entry in launchTarget[@"libraries"]) {
+                      NSString *name = entry[@"name"];
+                      if (![name hasPrefix:@"net.java.dev.jna:jna:"]) continue;
+                      ++jnaCount;
+                      if (![name isEqualToString:@"net.java.dev.jna:jna:5.13.0"]) jnaMismatch = YES;
+                  }
+                  if (jnaVersionId && jnaCount == 1 && !jnaMismatch) {'''
+          data = replace_one(data, old, new)
+          launcher.write_text(data)
+          PY
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          cat > "$temp/test.m" <<'OBJC'
+          #import "AirCompat264.h"
+          int main(void) {
+              @autoreleasepool {
+                  NSDictionary *vanilla = @{@"id":@"26.4.1", @"type":@"release", @"mainClass":@"net.minecraft.client.main.Main"};
+                  NSMutableDictionary *fabric = [@{@"id":@"fabric-loader-0.20.1-26.4.1",
+                      @"inheritsFrom":@"26.4.1", @"mainClass":@"net.fabricmc.loader.impl.launch.knot.KnotClient",
+                      @"libraries":@[@{@"name":@"net.fabricmc:fabric-loader:0.20.1"}]} mutableCopy];
+                  if (![AirCompat264BaseForLaunch(vanilla) isEqual:@"26.4.1"]) return 1;
+                  if (AirCompat264BaseForLaunch(fabric)) return 2;
+                  fabric[AirCompat264FabricMarker] = AirCompat264FabricBase(fabric, vanilla);
+                  if (![AirCompat264BaseForLaunch(fabric) isEqual:@"26.4.1"]) return 3;
+                  fabric[@"inheritsFrom"] = @"26.3";
+                  if (AirCompat264BaseForLaunch(fabric) || AirCompat264FabricBase(fabric, vanilla)) return 4;
+                  fabric[@"inheritsFrom"] = @"26.4.1";
+                  fabric[@"libraries"] = @[@{@"name":@"net.fabricmc:fabric-loader:0.19.0"}];
+                  if (AirCompat264FabricBase(fabric, vanilla)) return 5;
+                  fabric[@"mainClass"] = @"another.loader.Main";
+                  if (AirCompat264BaseForLaunch(fabric)) return 6;
+              }
+              return 0;
+          }
+          OBJC
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I tooling "$temp/test.m" -o "$temp/test"
+          "$temp/test"
+
       - name: Stage verified MoltenVK 1.4.2 for iOS
         shell: bash
         run: |
@@ -251,7 +323,7 @@ jobs:
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-Minecraft-26.4-maintenance-v6.ipa")
+          artifact = Path("output/Air-Minecraft-26.4-maintenance-v7.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
               files = ipa.namelist()
@@ -326,7 +398,7 @@ jobs:
       - name: Upload IPA and provenance
         uses: actions/upload-artifact@v4
         with:
-          name: minecraft-26.4-ios-maintenance-v6-${{ matrix.label }}
+          name: minecraft-26.4-ios-maintenance-v7-${{ matrix.label }}
           path: output/
           if-no-files-found: error
           compression-level: 0
