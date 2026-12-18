@@ -1,0 +1,558 @@
+diff --git a/Natives/AirPackRequirements.h b/Natives/AirPackRequirements.h
+new file mode 100644
+--- /dev/null
++++ b/Natives/AirPackRequirements.h
+@@ -0,0 +1,106 @@
++#pragma once
++#include <limits.h>
++#import <Foundation/Foundation.h>
++#import <CoreFoundation/CoreFoundation.h>
++
++// .mrpack requirements identify exact releases, not a search query or a version range.
++static inline BOOL AirPackVersionToken(id value) {
++    if (![value isKindOfClass:NSString.class] || [value length] == 0 || [value length] > 128) return NO;
++    return [(NSString *)value rangeOfString:@"\\A[A-Za-z0-9][A-Za-z0-9._+\\-]*\\z" options:NSRegularExpressionSearch].location != NSNotFound &&
++           ![@[@"latest", @"latest-release", @"latest-snapshot", @"unknown"] containsObject:[value lowercaseString]];
++}
++
++static inline NSError *AirPackError(NSString *reason) {
++    return [NSError errorWithDomain:@"ModpackImportError" code:4010 userInfo:@{NSLocalizedDescriptionKey:reason}];
++}
++
++static inline BOOL AirPackNumber(id value) {
++    return [value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID();
++}
++
++static inline BOOL AirPackRelativePath(id path) {
++    if (![path isKindOfClass:NSString.class] || ![path length] || [path hasPrefix:@"~"] ||
++        [path containsString:@"\\"] || [path containsString:@":"] ||
++        [path rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return NO;
++    for (NSString *part in [path componentsSeparatedByString:@"/"]) {
++        if (!part.length || [part isEqual:@"."] || [part isEqual:@".."]) return NO;
++    }
++    return YES;
++}
++
++static inline NSString *AirPackIndexProblem(NSDictionary *index) {
++    if (!AirPackNumber(index[@"formatVersion"]) || ![index[@"formatVersion"] isEqual:@1] ||
++        ![index[@"game"] isEqual:@"minecraft"]) return @"This is not a supported Minecraft Modrinth pack (format 1).";
++    NSDictionary *deps = index[@"dependencies"];
++    if (![deps isKindOfClass:NSDictionary.class] || !AirPackVersionToken(deps[@"minecraft"]))
++        return @"The pack must specify an exact Minecraft version.";
++    NSDictionary *loaders = @{@"fabric-loader":@"Fabric", @"quilt-loader":@"Quilt", @"forge":@"Forge", @"neoforge":@"NeoForge"};
++    NSString *prior = nil;
++    for (NSString *key in deps) {
++        if ([key isEqual:@"minecraft"]) continue;
++        if (!loaders[key]) return [NSString stringWithFormat:@"This pack requires an unsupported component: %@. Choose a pack for Fabric, Quilt, Forge, NeoForge or vanilla Minecraft.", key];
++        if (!AirPackVersionToken(deps[key])) return [NSString stringWithFormat:@"This pack must specify an exact %@ version.", loaders[key]];
++        if (prior) return [NSString stringWithFormat:@"This pack declares two loaders (%@ and %@). Choose a release built for one loader.", prior, loaders[key]];
++        prior = loaders[key];
++    }
++    if (![index[@"files"] isKindOfClass:NSArray.class]) return @"The pack has no valid file list.";
++    for (NSString *key in @[@"name", @"versionId"]) {
++        if (index[key] && ![index[key] isKindOfClass:NSString.class]) return @"Invalid pack name or release identifier.";
++    }
++    NSMutableSet *paths = [NSMutableSet set];
++    for (id file in index[@"files"]) {
++        if (![file isKindOfClass:NSDictionary.class] || !AirPackRelativePath(file[@"path"])) return @"The pack contains an invalid relative file path.";
++        id env = file[@"env"];
++        if (env && (![env isKindOfClass:NSDictionary.class] || ![@[@"unsupported", @"optional", @"required"] containsObject:env[@"client"] ?: @""]))
++            return @"A pack file declares an invalid client requirement.";
++        if ([env[@"client"] isEqual:@"unsupported"]) continue;
++        NSString *path = file[@"path"];
++        NSString *normalized = path.precomposedStringWithCanonicalMapping.lowercaseString;
++        if ([paths containsObject:normalized]) return [NSString stringWithFormat:@"Two client files write to the same location: %@", path];
++        [paths addObject:normalized];
++        id hashes = file[@"hashes"];
++        NSString *sha1 = [hashes isKindOfClass:NSDictionary.class] ? hashes[@"sha1"] : nil;
++        if (![sha1 isKindOfClass:NSString.class] || [sha1 rangeOfString:@"\\A[0-9a-fA-F]{40}\\z" options:NSRegularExpressionSearch].location == NSNotFound)
++            return [NSString stringWithFormat:@"Missing or invalid SHA-1 for %@.", path];
++        if (![file[@"downloads"] isKindOfClass:NSArray.class]) return [NSString stringWithFormat:@"Missing downloads for %@.", path];
++        // Air's own exporter uses [] when a matching file is bundled in overrides.
++        for (id item in file[@"downloads"]) {
++            NSURL *url = [item isKindOfClass:NSString.class] ? [NSURL URLWithString:item] : nil;
++            if (![url.scheme.lowercaseString isEqual:@"https"] || !url.host.length || url.user || url.password)
++                return [NSString stringWithFormat:@"Invalid HTTPS download for %@.", path];
++        }
++    }
++    return nil;
++}
++
++// The resolver's output is checked before it becomes an installed launch target.
++// Do not infer identity from a display name or select the latest available loader.
++static inline BOOL AirPackMetaProfileMatches(id profile, NSString *loader, NSString *version, NSString *minecraft) {
++    if (![profile isKindOfClass:NSDictionary.class] || ![profile[@"inheritsFrom"] isEqual:minecraft] ||
++        ![profile[@"mainClass"] isKindOfClass:NSString.class] || ![profile[@"mainClass"] length] ||
++        ![profile[@"libraries"] isKindOfClass:NSArray.class]) return NO;
++    NSString *prefix = [loader isEqual:@"Fabric"] ? @"net.fabricmc:fabric-loader:" : [loader isEqual:@"Quilt"] ? @"org.quiltmc:quilt-loader:" : nil;
++    if (!prefix) return NO;
++    NSString *exact = [prefix stringByAppendingString:version];
++    NSUInteger count = 0;
++    for (id lib in profile[@"libraries"]) {
++        if (![lib isKindOfClass:NSDictionary.class] || ![lib[@"name"] isKindOfClass:NSString.class]) return NO;
++        if ([lib[@"name"] hasPrefix:prefix]) {
++            if (![lib[@"name"] isEqual:exact]) return NO;
++            ++count;
++        }
++    }
++    return count == 1;
++}
++
++// Only historical game descriptors lacking javaVersion inherit the launcher's Java 8 default.
++static inline NSInteger AirPackRequiredJava(id profile, NSInteger fallback) {
++    if (![profile isKindOfClass:NSDictionary.class]) return 0;
++    NSDictionary *java = profile[@"javaVersion"];
++    if (!java) return fallback;
++    if (![java isKindOfClass:NSDictionary.class]) return 0;
++    NSNumber *major = java[@"majorVersion"] ?: java[@"version"];
++    if (!AirPackNumber(major) || major.doubleValue < 1 || major.doubleValue > INT_MAX ||
++        major.doubleValue != (double)major.integerValue) return 0;
++    return MAX(fallback, major.integerValue);
++}
+diff --git a/Natives/AirRuntimeChoice.h b/Natives/AirRuntimeChoice.h
+new file mode 100644
+--- /dev/null
++++ b/Natives/AirRuntimeChoice.h
+@@ -0,0 +1,38 @@
++#pragma once
++#include <limits.h>
++#include <stddef.h>
++#include <string.h>
++
++// The JRE's release file is authoritative; directory names/preferences may be stale.
++static inline int AirJREReleaseMajor(const char *text) {
++    if (!text) return 0;
++    for (const char *line = text; *line;) {
++        const char *end = strchr(line, '\n');
++        if (!end) end = line + strlen(line);
++        const char *last = end;
++        if (last > line && last[-1] == '\r') --last;
++        const char key[] = "JAVA_VERSION=\"";
++        if ((size_t)(last-line) > sizeof(key) && !strncmp(line, key, sizeof(key)-1) && last[-1] == '"') {
++            const char *v = line + sizeof(key)-1;
++            if (v+1 < last && v[0] == '1' && v[1] == '.') v += 2;
++            int major = 0;
++            const char *digits = v;
++            for (; v < last-1 && *v >= '0' && *v <= '9'; ++v) {
++                if (major > (INT_MAX-(*v-'0'))/10) return 0;
++                major = major*10 + (*v-'0');
++            }
++            if (v == digits || !(v == last-1 || *v == '.' || *v == '+' || *v == '-' || *v == '_')) return 0;
++            return major;
++        }
++        line = *end ? end+1 : end;
++    }
++    return 0;
++}
++
++// Order independent: keep a usable explicit preference; otherwise use the oldest
++// usable home meeting the minimum. Zero means no compatible home.
++static inline int AirJREChoose(int previous, int candidate, int preferred, int minimum) {
++    if (candidate < minimum || candidate < 1) return previous;
++    if (candidate == preferred || !previous) return candidate;
++    return previous != preferred && candidate < previous ? candidate : previous;
++}
+diff --git a/Natives/LauncherPreferences.h b/Natives/LauncherPreferences.h
+--- a/Natives/LauncherPreferences.h
++++ b/Natives/LauncherPreferences.h
+@@ -54,6 +54,7 @@
+ CGRect getSafeArea(CGRect screenBounds);
+ void setSafeArea(CGSize screenSize, CGRect safeArea);
+ 
++NSString* airUsableJavaVersionList(void);
+ NSString* getSelectedJavaHome(NSString* defaultJRETag, int minVersion);
+ 
+ NSArray* getRendererKeys(BOOL containsDefault);
+diff --git a/Natives/LauncherPreferences.m b/Natives/LauncherPreferences.m
+--- a/Natives/LauncherPreferences.m
++++ b/Natives/LauncherPreferences.m
+@@ -1,6 +1,7 @@
+ #import "config.h"
+ #import "utils.h"
+ #import "LauncherPreferences.h"
++#import "AirRuntimeChoice.h"
+ #import "PLPreferences.h"
+ #import "UIKit+hook.h"
+ #import <CoreFoundation/CoreFoundation.h>
+@@ -320,46 +321,44 @@
+     return nil;
+ }
+ 
++static NSDictionary<NSNumber *,NSString *> *airUsableJavaHomes(NSDictionary *pref) {
++    NSMutableDictionary *homes = [NSMutableDictionary dictionary];
++    if (![pref isKindOfClass:NSDictionary.class]) return homes;
++    for (id key in pref) {
++        if (![key isKindOfClass:NSString.class] || [key intValue] <= 0 ||
++            ![key isEqual:@([key intValue]).stringValue]) continue; // "0" contains preferences, not a runtime.
++        id entry = pref[key];
++        if (![entry isKindOfClass:NSString.class] || ![entry length]) continue;
++        NSString *dir = [entry isEqual:@"internal"]
++            ? [NSString stringWithFormat:@"%@/java_runtimes/java-%@-openjdk", NSBundle.mainBundle.bundlePath, key]
++            : [NSString stringWithFormat:@"%s/java_runtimes/%@", getenv("POJAV_HOME"), entry];
++        if (![NSFileManager.defaultManager fileExistsAtPath:dir]) continue;
++        NSString *home = ameNormalizeJREHome(dir);
++        if (!home) continue;
++        NSString *release = [NSString stringWithContentsOfFile:[home stringByAppendingPathComponent:@"release"]
++                                                     encoding:NSUTF8StringEncoding error:NULL];
++        int major = AirJREReleaseMajor(release.UTF8String);
++        if (major == [key intValue]) homes[@(major)] = home;
++        else NSLog(@"[JRE] Skipping mismatched runtime %@ (release reports %d)", key, major);
++    }
++    return homes;
++}
++
++NSString *airUsableJavaVersionList(void) {
++    NSArray *keys = [[airUsableJavaHomes(getPrefObject(@"java.java_homes")) allKeys] sortedArrayUsingSelector:@selector(compare:)];
++    return keys.count ? [[keys valueForKey:@"stringValue"] componentsJoinedByString:@", "] : @"none";
++}
++
+ NSString* getSelectedJavaHome(NSString* defaultJRETag, int minVersion) {
+     NSDictionary *pref = getPrefObject(@"java.java_homes");
+-    NSDictionary<NSString *, NSString *> *selected = pref[@"0"];
+-    NSString *selectedVer = selected[defaultJRETag];
+-    if (minVersion > selectedVer.intValue) {
+-        NSArray *sortedVersions = [pref.allKeys valueForKeyPath:@"self.integerValue"];
+-        sortedVersions = [sortedVersions sortedArrayUsingSelector:@selector(compare:)];
+-        BOOL found = NO;
+-        for (NSNumber *version in sortedVersions) {
+-            if (version.intValue >= minVersion) {
+-                selectedVer = version.stringValue;
+-                found = YES;
+-                break;
+-            }
+-        }
+-        // 修复：原代码在找不到满足 minVersion 的 runtime 时 selectedVer 仍为初始值（如 "17"），
+-        // 导致 if (!selectedVer) 永远为假，静默降级到 Java 17 启动 26.x 等新版本时必然崩溃。
+-        if (!found) {
+-            NSLog(@"Error: requested Java >= %d was not installed! (available: %@)", minVersion, sortedVersions);
+-            return nil;
+-        }
+-    }
+-
+-    id selectedDir = pref[selectedVer];
+-    if ([selectedDir isEqualToString:@"internal"]) {
+-        selectedDir = [NSString stringWithFormat:@"%@/java_runtimes/java-%@-openjdk", NSBundle.mainBundle.bundlePath, selectedVer];
+-    } else {
+-        selectedDir = [NSString stringWithFormat:@"%s/java_runtimes/%@", getenv("POJAV_HOME"), selectedDir];
+-    }
+-
+-    if ([NSFileManager.defaultManager fileExistsAtPath:selectedDir]) {
+-        // ★ [JRE-NEST] 目录存在 ≠ 是可用的 JRE 根：探测真身(release+libjvm)并自动纠正一层嵌套。
+-        NSString *normalized = ameNormalizeJREHome(selectedDir);
+-        if (normalized) return normalized;
+-        NSLog(@"★ [JRE-NEST] selected runtime invalid: %@", selectedDir);
+-        return nil;
+-    } else {
+-        NSLog(@"Error: selected runtime for %@ does not exist: %@", defaultJRETag, selectedDir);
+-        return nil;
+-    }
++    NSDictionary *selected = [pref isKindOfClass:NSDictionary.class] ? pref[@"0"] : nil;
++    id raw = [selected isKindOfClass:NSDictionary.class] ? selected[defaultJRETag] : nil;
++    int preferred = [raw respondsToSelector:@selector(intValue)] ? [raw intValue] : 0;
++    NSDictionary *homes = airUsableJavaHomes(pref);
++    int choice = 0;
++    for (NSNumber *key in homes) choice = AirJREChoose(choice, key.intValue, preferred, minVersion);
++    if (!choice) NSLog(@"[JRE] Java %d+ required; usable Java versions: %@", minVersion, homes.allKeys);
++    return homes[@(choice)];
+ }
+ 
+ #pragma mark Renderer
+diff --git a/Natives/ModpackImportService.m b/Natives/ModpackImportService.m
+--- a/Natives/ModpackImportService.m
++++ b/Natives/ModpackImportService.m
+@@ -16,6 +16,28 @@
+ //
+ 
+ #import "ModpackImportService.h"
++#import "AirPackRequirements.h"
++#import <CommonCrypto/CommonDigest.h>
++
++// Check files restored by Air's offline exporter without reading a large JAR into RAM.
++static BOOL airPackBundledFileMatches(NSString *path, NSString *sha1) {
++    NSInputStream *stream = [NSInputStream inputStreamWithFileAtPath:path];
++    if (!stream) return NO;
++    CC_SHA1_CTX ctx;
++    CC_SHA1_Init(&ctx);
++    [stream open];
++    uint8_t bytes[32768];
++    NSInteger n;
++    while ((n = [stream read:bytes maxLength:sizeof(bytes)]) > 0) CC_SHA1_Update(&ctx, bytes, (CC_LONG)n);
++    [stream close];
++    if (n < 0) return NO;
++    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
++    CC_SHA1_Final(digest, &ctx);
++    NSMutableString *hex = [NSMutableString stringWithCapacity:40];
++    for (NSUInteger i = 0; i < sizeof(digest); i++) [hex appendFormat:@"%02x", digest[i]];
++    return [hex isEqual:sha1.lowercaseString];
++}
++
+ #import <UIKit/UIKit.h>
+ #import "installer/FabricUtils.h"
+ #import "installer/modpack/ModpackUtils.h"
+@@ -987,6 +1009,11 @@
+         return nil;
+     }
+ 
++    NSString *problem = AirPackIndexProblem(indexDict);
++    if (problem) {
++        if (error) *error = AirPackError(problem);
++        return nil;
++    }
+     NSDictionary *dependencies = indexDict[@"dependencies"];
+     NSString *minecraftVersion = nil, *loader = nil, *loaderVersion = nil;
+     [self resolveModrinthDependencies:dependencies
+@@ -1149,6 +1176,30 @@
+ 
+     if (progress) progress(0.05, localize(@"i18n_str_1290", nil));
+ 
++    BOOL strictPack = [format isEqual:@"modrinth"];
++    NSString *base = modpackInfo[@"minecraftVersion"];
++    NSInteger requiredJava = 0;
++    if (strictPack) {
++        NSError *parentError = nil;
++        if ([ForgeDirectInstaller ensureParentVersionExists:base error:&parentError]) {
++            NSString *file = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", getenv("POJAV_GAME_DIR"), base];
++            NSDictionary *parent = parseJSONFromFile(file);
++            if ([parent isKindOfClass:NSDictionary.class] && [parent[@"id"] isEqual:base] && !parent[@"inheritsFrom"]) {
++                requiredJava = AirPackRequiredJava(parent, 8);
++            }
++        }
++        if (!requiredJava || !getSelectedJavaHome(requiredJava <= 8 ? @"1_16_5_older" : @"1_17_newer", (int)requiredJava)) {
++            NSString *why = requiredJava ? [NSString stringWithFormat:@"Minecraft %@ requires Java %ld or newer. Usable iOS runtimes: %@. Install or select a compatible runtime in Settings.", base, (long)requiredJava, airUsableJavaVersionList()]
++                : [NSString stringWithFormat:@"Cannot resolve Minecraft %@ and its Java requirement: %@", base, parentError.localizedDescription ?: @"invalid or missing game metadata."];
++            NSError *failure = AirPackError(why);
++            if (error) *error = failure;
++            [manager updateTaskWithId:taskId stageAtIndex:0 status:PLTaskStageStatusFailed];
++            [manager updateTaskWithId:taskId error:failure];
++            [self cleanupAbortedImportWithGameDir:nil mainTaskFailed:YES];
++            return NO;
++        }
++    }
++
+     NSString *gameDirAbsolute = [self absoluteGameDirForModpackId:modpackId];
+     NSString *gameDirRelative = [self relativeGameDirForModpackId:modpackId];
+ 
+@@ -1244,15 +1295,62 @@
+     NSString *loader = modpackInfo[@"loader"];
+     NSString *loaderVersion = modpackInfo[@"loaderVersion"];
+     NSString *minecraftVersion = modpackInfo[@"minecraftVersion"];
+-    NSString *versionId = [self versionIdForModpack:modpackInfo];
++    BOOL sharedVanilla = strictPack && [loader isEqual:@"Vanilla"];
++    // Vanilla packs share the actual Mojang version; only their game directories are isolated.
++    NSString *versionId = sharedVanilla ? minecraftVersion : [self versionIdForModpack:modpackInfo];
+ 
+     NSError *loaderError = nil;
+-    BOOL loaderSuccess = [self installModLoader:loader
++    if (strictPack && !sharedVanilla) {
++        NSString *dir = [NSString stringWithFormat:@"%s/versions/%@", getenv("POJAV_GAME_DIR"), versionId];
++        if ([fm fileExistsAtPath:dir]) loaderError = AirPackError(@"A local installation already owns this version directory. Re-import the pack to create a fresh instance.");
++        if (loaderError || ![fm createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:&loaderError]) {
++            if (error) *error = loaderError;
++            [manager updateTaskWithId:taskId stageAtIndex:3 status:PLTaskStageStatusFailed];
++            [manager updateTaskWithId:taskId error:loaderError];
++            [self cleanupAbortedImportWithGameDir:gameDirAbsolute mainTaskFailed:YES];
++            return NO;
++        }
++        self.createdVersionJsonDir = dir;
++    }
++    BOOL loaderSuccess = sharedVanilla || [self installModLoader:loader
+                                  loaderVersion:loaderVersion
+                                 minecraftVersion:minecraftVersion
+                                        versionId:versionId
+                                    gameDirAbsolute:gameDirAbsolute
+                                           error:&loaderError];
++    if (strictPack && loaderSuccess && !sharedVanilla) {
++        NSString *file = [self.createdVersionJsonDir stringByAppendingPathComponent:[versionId stringByAppendingPathExtension:@"json"]];
++        NSMutableDictionary *child = parseJSONFromFile(file);
++        BOOL metaLoader = [loader isEqual:@"Fabric"] || [loader isEqual:@"Quilt"];
++        BOOL identity = [child isKindOfClass:NSDictionary.class] && [child[@"inheritsFrom"] isEqual:minecraftVersion] &&
++            (!metaLoader || AirPackMetaProfileMatches(child, loader, loaderVersion, minecraftVersion));
++        if (!identity) {
++            loaderError = AirPackError(@"The downloaded loader profile does not match the pack's Minecraft and loader requirements.");
++            loaderSuccess = NO;
++        } else {
++            // The on-disk id, the id passed to the Java launcher and the owned folder must match.
++            // Never change the loader coordinate or its vanilla parent.
++            if (metaLoader) {
++                child[@"id"] = versionId;
++                NSData *json = [NSJSONSerialization dataWithJSONObject:child options:0 error:&loaderError];
++                loaderSuccess = json && [json writeToFile:file options:NSDataWritingAtomic error:&loaderError];
++            }
++            requiredJava = AirPackRequiredJava(child, requiredJava);
++            if (loaderSuccess && (!requiredJava || !getSelectedJavaHome(requiredJava <= 8 ? @"1_16_5_older" : @"1_17_newer", (int)requiredJava))) {
++                loaderError = AirPackError(requiredJava ? [NSString stringWithFormat:@"This loader requires Java %ld or newer. Usable iOS runtimes: %@. Check Settings.", (long)requiredJava, airUsableJavaVersionList()] : @"This loader declares an invalid Java requirement.");
++                loaderSuccess = NO;
++            }
++        }
++    }
++    if (strictPack && !loaderSuccess) {
++        NSString *why = [NSString stringWithFormat:@"Cannot install %@ %@ for Minecraft %@. %@", loader, loaderVersion, minecraftVersion, loaderError.localizedDescription ?: @"Check the pack release and retry."];
++        NSError *failure = AirPackError(why);
++        if (error) *error = failure;
++        [manager updateTaskWithId:taskId stageAtIndex:3 status:PLTaskStageStatusFailed];
++        [manager updateTaskWithId:taskId error:failure];
++        [self cleanupAbortedImportWithGameDir:gameDirAbsolute mainTaskFailed:YES];
++        return NO;
++    }
+     if (!loaderSuccess) {
+         // 加载器安装失败不阻断 (用户可能已经手动安装)
+         NSLog(@"[ModpackImport] Loader installation failed (user may have already installed): %@", loaderError.localizedDescription);
+@@ -1277,6 +1375,14 @@
+                                           minecraftVersion:minecraftVersion
+                                                  progress:progress
+                                                     error:&versionDLError];
++    if (strictPack && (!versionDLOK || self.failedFiles.count)) {
++        NSError *failure = versionDLError ?: AirPackError([NSString stringWithFormat:@"Required game files for Minecraft %@ are missing. Check Downloads and retry.", minecraftVersion]);
++        if (error) *error = failure;
++        [manager updateTaskWithId:taskId stageAtIndex:4 status:PLTaskStageStatusFailed];
++        [manager updateTaskWithId:taskId error:failure];
++        [self cleanupAbortedImportWithGameDir:gameDirAbsolute mainTaskFailed:YES];
++        return NO;
++    }
+     if (!versionDLOK) {
+         NSLog(@"[ModpackImport] Warning: Full version download failed: %@", versionDLError.localizedDescription);
+         // 不阻断导入：用户可能已手动下载过原版文件，或者后续启动时按需下载
+@@ -1307,6 +1413,11 @@
+ 
+     // 第 4 步: 写 profile
+     if (progress) progress(0.95, localize(@"i18n_str_1294", nil));
++    if (strictPack) {
++        NSMutableDictionary *resolved = [modpackInfo mutableCopy];
++        resolved[@"airResolvedJava"] = @(requiredJava);
++        modpackInfo = resolved;
++    }
+     NSString *profileName = [self createProfileForModpack:modpackInfo
+                                           gameDirRelative:gameDirRelative
+                                                 versionId:versionId
+@@ -1322,7 +1433,10 @@
+     savedModpack[@"gameDirAbsolute"] = gameDirAbsolute;
+     savedModpack[@"gameDirRelative"] = gameDirRelative;
+     savedModpack[@"profileName"] = profileName;
+-    savedModpack[@"versionId"] = versionId;
++    // deleteModpack removes versionId from the shared versions tree; never let a vanilla
++    // pack take ownership of the game installation.
++    if (!sharedVanilla) savedModpack[@"versionId"] = versionId;
++    else [savedModpack removeObjectForKey:@"versionId"];
+     savedModpack[@"importDate"] = [self iso8601StringFromDate:[NSDate date]];
+     [self saveImportedModpack:savedModpack];
+ 
+@@ -1638,6 +1752,13 @@
+         }
+ 
+         NSArray *downloads = [fileInfo[@"downloads"] isKindOfClass:[NSArray class]] ? fileInfo[@"downloads"] : @[];
++        if ([format isEqual:@"modrinth"] && !downloads.count) {
++            NSString *path = [modsDir.stringByDeletingLastPathComponent stringByAppendingPathComponent:fileInfo[@"path"]];
++            if (airPackBundledFileMatches(path, fileInfo[@"hashes"][@"sha1"])) continue;
++            if ([clientEnv isEqual:@"optional"] && ![NSFileManager.defaultManager fileExistsAtPath:path]) continue;
++            if (error) *error = AirPackError([NSString stringWithFormat:@"File %@ has no download and was not restored with the expected hash. Use a complete pack release.", fileInfo[@"path"]]);
++            return NO;
++        }
+         if (![downloads.firstObject isKindOfClass:[NSString class]] || ![fileInfo[@"path"] isKindOfClass:[NSString class]]) {
+             // 关键修复：URL 为空时不应静默跳过而不计数，否则进度条永远卡住、用户也无法感知有缺失。
+             // 预筛剔除并计入警告计数（与旧行为一致：不算失败，仅日志提示）。
+@@ -1958,7 +2079,8 @@
+                     @synchronized(aggregate) {
+                         aggregate[@"success"] = @([aggregate[@"success"] unsignedLongValue] + 1);
+                     }
+-                } else if ([self isResourceNotFoundError:dlError]) {
++                } else if ([self isResourceNotFoundError:dlError] &&
++                           (![format isEqual:@"modrinth"] || [fileInfo[@"env"][@"client"] isEqual:@"optional"])) {
+                     // Task 3.2：404/NotFound 表示资源在该源上不存在（重试/换源也无效），
+                     // 跳过并计入"跳过"警告列表（非失败），不阻断导入、不进 failedFiles。
+                     NSLog(@"[ModpackImport] File not found (404), skipping: %@ (%@)", fileName, recordURL);
+@@ -2769,7 +2891,7 @@
+     // 不写此字段时启动器可能用默认 Java 8 启动 MC 1.18+ 导致崩溃
+     NSString *mcVersion = modpackInfo[@"minecraftVersion"];
+     if (mcVersion.length > 0) {
+-        NSInteger javaMajor = [self javaMajorVersionForMC:mcVersion];
++        NSInteger javaMajor = [modpackInfo[@"airResolvedJava"] integerValue] ?: [self javaMajorVersionForMC:mcVersion];
+         profile[@"javaVersion"] = @{
+             @"component": @"java-runtime",
+             @"majorVersion": @(javaMajor)
+diff --git a/tests/air_pack_requirements.m b/tests/air_pack_requirements.m
+new file mode 100644
+--- /dev/null
++++ b/tests/air_pack_requirements.m
+@@ -0,0 +1,46 @@
++#import "AirPackRequirements.h"
++#include <stdio.h>
++#define CHECK(...) do { if (!(__VA_ARGS__)) { fprintf(stderr, "failed at line %d\n", __LINE__); return 1; } } while(0)
++static NSDictionary *indexFor(NSDictionary *deps, NSArray *files) {
++    return @{@"formatVersion":@1, @"game":@"minecraft", @"dependencies":deps, @"files":files};
++}
++int main(void) {
++    @autoreleasepool {
++        CHECK(!AirPackIndexProblem(indexFor(@{@"minecraft":@"1.21.1"}, @[])));
++        for (NSString *version in @[@"0.14.25", @"0.16.14", @"0.20.1", @"1.0.0-beta.1+build.2"]) {
++            CHECK(!AirPackIndexProblem(indexFor(@{@"minecraft":@"26.4.1", @"fabric-loader":version}, @[])));
++            NSDictionary *p = @{@"inheritsFrom":@"26.4.1", @"mainClass":@"net.fabricmc.loader.impl.launch.knot.KnotClient",
++                @"libraries":@[@{@"name":[@"net.fabricmc:fabric-loader:" stringByAppendingString:version]}]};
++            CHECK(AirPackMetaProfileMatches(p, @"Fabric", version, @"26.4.1"));
++            CHECK(!AirPackMetaProfileMatches(p, @"Fabric", version, @"1.21.1"));
++            CHECK(!AirPackMetaProfileMatches(p, @"Fabric", @"123.0.0", @"26.4.1"));
++        }
++        NSDictionary *q = @{@"inheritsFrom":@"1.20.1", @"mainClass":@"org.quiltmc.loader.impl.launch.knot.KnotClient",
++            @"libraries":@[@{@"name":@"org.quiltmc:quilt-loader:0.26.4"}]};
++        CHECK(AirPackMetaProfileMatches(q, @"Quilt", @"0.26.4", @"1.20.1"));
++        CHECK(!AirPackMetaProfileMatches(q, @"Fabric", @"0.26.4", @"1.20.1"));
++        CHECK(AirPackIndexProblem(indexFor(@{@"minecraft":@"26.4", @"other-loader":@"1.2"}, @[])));
++        CHECK(AirPackIndexProblem(indexFor(@{@"minecraft":@"26.4", @"fabric-loader":@"1", @"quilt-loader":@"2"}, @[])));
++        CHECK(AirPackIndexProblem(indexFor(@{@"minecraft":@"latest-release"}, @[])));
++        CHECK(AirPackIndexProblem(indexFor(@{@"minecraft":@"1.21", @"fabric-loader":@123}, @[])));
++        CHECK(AirPackIndexProblem(indexFor(@{@"minecraft":@"1.21", @"fabric-loader":@">=0.16"}, @[])));
++        CHECK(AirPackRelativePath(@"mods/nested/sample.jar"));
++        CHECK(!AirPackRelativePath(@"")); CHECK(!AirPackRelativePath(@"/absolute"));
++        CHECK(!AirPackRelativePath(@"a/../b")); CHECK(!AirPackRelativePath(@"a\\b"));
++        NSDictionary *f = @{@"path":@"mods/x.jar", @"downloads":@[@"https://cdn.modrinth.com/x.jar"],
++            @"hashes":@{@"sha1":@"0000000000000000000000000000000000000000"}};
++        CHECK(!AirPackIndexProblem(indexFor(@{@"minecraft":@"26.4"}, @[f])));
++        CHECK(AirPackIndexProblem(indexFor(@{@"minecraft":@"26.4"}, @[f, f])));
++        NSMutableDictionary *offline = [f mutableCopy]; offline[@"downloads"] = @[];
++        CHECK(!AirPackIndexProblem(indexFor(@{@"minecraft":@"26.4"}, @[offline])));
++        offline[@"downloads"] = @[@"file:///offline"];
++        CHECK(AirPackIndexProblem(indexFor(@{@"minecraft":@"26.4"}, @[offline])));
++        CHECK(AirPackRequiredJava(@{@"javaVersion":@{@"majorVersion":@25}}, 8) == 25);
++        CHECK(AirPackRequiredJava(@{@"javaVersion":@{@"majorVersion":@17}}, 21) == 21);
++        CHECK(AirPackRequiredJava(@{}, 8) == 8); CHECK(!AirPackRequiredJava(@{@"javaVersion":@{}}, 8));
++        CHECK(!AirPackRequiredJava(@{@"javaVersion":@{@"majorVersion":@"21.5"}}, 8));
++        CHECK(!AirPackRequiredJava(@{@"javaVersion":@{@"majorVersion":@YES}}, 8));
++    }
++    puts("PASS: pack requirements, exact profiles, file paths and Java metadata");
++    return 0;
++}
+diff --git a/tests/air_runtime_choice.c b/tests/air_runtime_choice.c
+new file mode 100644
+--- /dev/null
++++ b/tests/air_runtime_choice.c
+@@ -0,0 +1,31 @@
++#include "AirRuntimeChoice.h"
++#include <assert.h>
++#include <stdio.h>
++int main(void) {
++    assert(AirJREReleaseMajor("OS_NAME=\"Darwin\"\nJAVA_VERSION=\"1.8.0_452\"\n") == 8);
++    assert(AirJREReleaseMajor("JAVA_VERSION=\"21.0.4+7\"\r\n") == 21);
++    assert(AirJREReleaseMajor("JAVA_VERSION=\"25-ea\"") == 25);
++    assert(AirJREReleaseMajor("JAVA_VERSION=\"25\"") == 25);
++    assert(!AirJREReleaseMajor("JAVA_VERSION=\"unknown\""));
++    assert(!AirJREReleaseMajor("NOT_JAVA_VERSION=\"25\""));
++    assert(!AirJREReleaseMajor("JAVA_VERSION=\"25oops\""));
++    assert(!AirJREReleaseMajor("JAVA_VERSION=\"2123456789000\""));
++    int versions[] = {8, 17, 21, 25};
++    for (int mask = 0; mask < 16; ++mask)
++      for (int prefer = 0; prefer < 5; ++prefer)
++        for (int min = 0; min < 28; ++min) {
++            int pref = prefer < 4 ? versions[prefer] : 0, expected = 0;
++            for (int j = 0; j < 4; ++j) if ((mask & (1<<j)) && versions[j] >= min) {
++                if (!expected || versions[j] == pref) expected = versions[j];
++            }
++            for (int first = 0; first < 4; ++first) {
++                int actual = 0;
++                for (int j = 0; j < 4; ++j) {
++                    int i=(j+first)%4;
++                    if (mask & (1<<i)) actual=AirJREChoose(actual,versions[i],pref,min);
++                }
++                assert(actual == expected);
++            }
++        }
++    puts("PASS: release parsing and 8,960 selection cases");
++}
