@@ -1,0 +1,907 @@
+diff --git a/Natives/AmeRootTabController.h b/Natives/AmeRootTabController.h
+index 739aab3ae46eee1718f941ececc65378064a8348..d2ab9c961dff01ce6bd96b1f4559cd404020cd52 100644
+--- a/Natives/AmeRootTabController.h
++++ b/Natives/AmeRootTabController.h
+@@ -10,13 +10,17 @@
+ //
+ #import <UIKit/UIKit.h>
+ 
+-/// 标签被点:userInfo = @{@"index": @(0…4)}。LauncherMenuViewController 监听后
+-/// 直接调用已有的 handleMenuSelection: —— 导航语义一个字不变。
++// Keep shortcut routing, tab notifications and locale restoration in sync.
++typedef NS_ENUM(NSInteger, AmeLauncherTab) {
++    AmeTabHome = 0,
++    AmeTabDownload,
++    AmeTabInstances,
++    AmeTabSettings,
++};
++
+ extern NSString * const AmeTabTappedNotification;
+ 
+ @interface AmeRootTabController : UITabBarController
+-/// 用给定主页(内容)建控制器:5 个标签 = 主页 / 下载 / AI / 实例 / 设置。
+-/// 主页承载真实内容(LauncherRootViewController 或 CardLayout),其余 4 个是空壳,
+-/// 点中后只广播通知并立刻把选中切回主页 —— 内容始终在屏幕上,底栏始终是系统的。
++/// Home, Downloads, Instances and Settings keep independent navigation stacks.
+ + (instancetype)tabControllerWithHomeViewController:(UIViewController *)home;
+ @end
+diff --git a/Natives/AmeRootTabController.m b/Natives/AmeRootTabController.m
+index d321f6722ed4287d727137d7b78d1169effa19f3..e41c6f566b09c17eff5d74302646fda0f3138195 100644
+--- a/Natives/AmeRootTabController.m
++++ b/Natives/AmeRootTabController.m
+@@ -3,7 +3,7 @@
+ //  ★ [ROOTTAB] 见头文件注释。
+ //
+ //  ★ 第 3 版(正经结构,和音乐 / LiveContainer / SideStore 同构):
+-//    根 = UITabBarController,5 个标签【各自是真页面】,统统交给 UIKit:
++//    根 = UITabBarController,4 个标签【各自是真页面】,统统交给 UIKit:
+ //      · 触摸:UIKit 自己管(不再手工塞视图、不再关交互 —— 上一版的坑)
+ //      · 生命周期:真子控制器 ⇒ viewWillAppear 等回调正常(修「JIT 一直检测中」)
+ //      · 横竖屏 / 安全区:UIKit 自己算
+@@ -18,7 +18,6 @@
+ // ★ [TAB-INST-REVERT] 「实例」标签改回单页 ⇒ 本文件不再需要 LauncherCardLayoutViewController.h
+ //   (E1InstancesPanelView 不在这里实例化;类仍保留在 LauncherCardLayoutViewController.{h,m})。
+ #import "LauncherPreferencesViewController.h"
+-#import "AI/AISessionListViewController.h"
+ // ★ [MP-RESTORE] 联机入口
+ #import "TerracottaViewController.h"
+ 
+@@ -27,7 +26,7 @@ NSString * const AmeTabTappedNotification = @"AmeTabTapped";   // ★ [ROOTTAB]
+ @interface AmeRootTabController () <UITabBarControllerDelegate>   // ★ 声明协议,消掉 delegate 赋值警告
+ @end
+ 
+-// ★ [TAB-INST-REVERT] 已删除分段容器 InstancesTabViewController:「实例」标签(index 3)
++// ★ [TAB-INST-REVERT] 已删除分段容器 InstancesTabViewController:「实例」标签(index 2)
+ //   恢复为单页 VersionManagerViewController(与 [TAB-CROSSTALK] 之前一致,带它自己的导航栈/返回键行为)。
+ //   E1 实例网格 E1InstancesPanelView 保留在 LauncherCardLayoutViewController.{h,m},
+ //   但当前无活宿主(全仓无人调 e1ShowInstancesPage)⇒ 不在「主页」或「实例」标签下占任何位置。
+@@ -89,13 +88,12 @@ static UIViewController *AmeWrapInNav(UIViewController *vc) {
+ + (instancetype)tabControllerWithHomeViewController:(UIViewController *)home {
+     AmeRootTabController *tbc = [[AmeRootTabController alloc] init];
+ 
+-    // ★ [I18N] 5 项:主页 · 下载 · AI · 实例 · 设置（★ 已按用户指示删掉「多人游戏」）
++    // ★ [I18N] 4 项:主页 · 下载 · 实例 · 设置（★ 已按用户指示删掉「多人游戏」）
+     // 标题经 localize 现取（键名 tab.*，四语同步在 Localizable.strings）；语言切换时
+     // SceneDelegate 会重建根 UI，这里的标题自然跟新。
+     NSArray<NSDictionary *> *items = @[
+         @{@"t": localize(@"tab.home", @"主页"),      @"i": @"house.fill"},
+         @{@"t": localize(@"tab.download", @"下载"),  @"i": @"arrow.down.circle.fill"},
+-        @{@"t": localize(@"tab.ai", @"AI"),          @"i": @"sparkles"},
+         @{@"t": localize(@"tab.instances", @"实例"), @"i": @"square.stack.3d.up.fill"},
+         @{@"t": localize(@"tab.settings", @"设置"),  @"i": @"gearshape.fill"},
+     ];
+@@ -104,13 +102,12 @@ static UIViewController *AmeWrapInNav(UIViewController *vc) {
+     for (NSInteger i = 0; i < (NSInteger)items.count; i++) {
+         UIViewController *content = nil;
+         switch (i) {
+-            case 0: content = home ?: [[UIViewController alloc] init]; break;   // 主页 = 启动器现有全部界面
++            case AmeTabHome: content = home ?: [[UIViewController alloc] init]; break;   // 主页 = 启动器现有全部界面
+             // ★ [ROOTTAB-FIX] 下载 = 【下载实例】(DownloadViewController:版本/模组/光影/资源包…七标签),
+             //   ★ 不包导航控制器 —— 包了会多一条导航栏,把内容整体压低(用户报"下载实例界面还是有点低")。
+-            case 1: content = [[DownloadViewController alloc] init]; break;
+-            case 2: content = [[AISessionListViewController alloc] init]; break;
+-            case 3: content = [[VersionManagerViewController alloc] init]; break;   // ★ [TAB-INST-REVERT] 实例标签 = 版本管理单页(恢复原状,无分段)
+-            case 4: content = [[LauncherPreferencesViewController alloc] init]; break;
++            case AmeTabDownload: content = [[DownloadViewController alloc] init]; break;
++            case AmeTabInstances: content = [[VersionManagerViewController alloc] init]; break;   // ★ [TAB-INST-REVERT] 实例标签 = 版本管理单页(恢复原状,无分段)
++            case AmeTabSettings: content = [[LauncherPreferencesViewController alloc] init]; break;
+             default: content = [[UIViewController alloc] init]; break;
+         }
+ 
+diff --git a/Natives/AmeTabBar.swift b/Natives/AmeTabBar.swift
+index 6da8287a48ad304c21d3e9a9fef736c89c376e2b..b8a9258cb4d94fcab00e1909469b5a156734b969 100644
+--- a/Natives/AmeTabBar.swift
++++ b/Natives/AmeTabBar.swift
+@@ -8,10 +8,10 @@
+ //      【右边】(inline 版式),容器 68→92 也救不回来(截图 md5 与 ② 完全相同);
+ //    · 参考对象 LiveContainer(LiveContainerSwiftUI/Views/LCTabView.swift)其实
+ //      只有一句 `TabView { … .tabItem { Label(…) } }`,没有任何自绘 / appearance。
+-//  ⇒ 本文件照它的做法:纯 SwiftUI TabView + 5 个 .tabItem { Label },
++//  ⇒ 本文件照它的做法:纯 SwiftUI TabView + 4 个 .tabItem { Label },
+ //    **外观一个字节都不自定义**(玻璃 / 圆角 / 图标在上中文在下的版式全交给系统),
+ //    只负责三件事:
+-//      ① 5 项菜单(★ 已按用户指示删掉「多人游戏」);
++//      ① 4 项菜单(★ 已按用户指示删掉「多人游戏」);
+ //      ② 选中时广播 ObjC 通知 AmeTabSelected(userInfo = @{@"index": @(v)});
+ //      ③ 暴露 setIconSize: / setHeight: / setStyle: 三个可调口(UserDefaults 键)。
+ //
+@@ -28,7 +28,7 @@ import UIKit
+ 
+ /// 选中标签时广播的通知名。ObjC 侧用
+ /// [[NSNotificationCenter defaultCenter] addObserver:… name:@"AmeTabSelected"]
+-/// 监听;userInfo = @{@"index": @(v)}(v 是 0…4 的菜单下标)。
++/// 监听;userInfo = @{@"index": @(v)}(v 是 0…3 的菜单下标)。
+ /// 注意:Swift 的 NotificationCenter.default 就是 ObjC 的 defaultCenter,名字逐字一致。
+ let AmeTabSelectedNotificationName = "AmeTabSelected"
+ 
+@@ -36,29 +36,28 @@ let AmeTabSelectedNotificationName = "AmeTabSelected"
+ /// 也是 ObjC 侧 +[AmeTabBarHost setXxx:] 写入的键:
+ ///   ameTabStyle    : 0 = 悬浮胶囊(默认) / 1 = 满宽
+ ///   ameTabHeight   : 56…96,默认 83
+-///   ameTabIconSize : 20…44,默认 34(SF Symbol pointSize)
++///   ameTabIconSize : 20…34,默认 34(SF Symbol pointSize)
+ enum AmeTabBarPrefKey {
+     static let style    = "ameTabStyle"
+     static let height   = "ameTabHeight"
+     static let iconSize = "ameTabIconSize"
+ }
+ 
+-// MARK: - 菜单定义(★ 5 项;id == tag == ObjC menuItems 下标,一一对应)
++// MARK: - 菜单定义(★ 4 项;id == tag == ObjC menuItems 下标,一一对应)
+ 
+ struct AmeTabItem: Identifiable {
+     let id: Int          // == menuItems 下标
+-    let title: String    // 中文短名(标签栏宽度有限,统一两字 / AI)
++    let title: String    // 中文短名(标签栏宽度有限,统一两字)
+     let symbol: String   // SF Symbol
+ }
+ 
+-/// ★ 5 项,与 LauncherMenuViewController.m 的 menuItems 顺序严格一致(无「多人游戏」):
+-///   0 实例 · 1 下载 · 2 AI · 3 资源 · 4 设置
++/// ★ 4 项,与 LauncherMenuViewController.m 的 menuItems 顺序严格一致(无「多人游戏」):
++///   0 主页 · 1 下载 · 2 实例 · 3 设置
+ let AmeTabItems: [AmeTabItem] = [
+     AmeTabItem(id: 0, title: "主页", symbol: "house.fill"),
+     AmeTabItem(id: 1, title: "下载", symbol: "arrow.down.circle.fill"),
+-    AmeTabItem(id: 2, title: "AI",   symbol: "sparkles"),
+-    AmeTabItem(id: 3, title: "实例", symbol: "square.stack.3d.up.fill"),
+-    AmeTabItem(id: 4, title: "设置", symbol: "gearshape.fill"),
++    AmeTabItem(id: 2, title: "实例", symbol: "square.stack.3d.up.fill"),
++    AmeTabItem(id: 3, title: "设置", symbol: "gearshape.fill"),
+ ]
+ 
+ // MARK: - 状态
+@@ -76,7 +75,7 @@ final class AmeBarModel: ObservableObject {
+ struct AmeBar: View {
+     @Binding var sel: Int
+ 
+-    /// 图标大小(SF Symbol pointSize):默认 34,键 ameTabIconSize(20…44)。
++    /// 图标大小(SF Symbol pointSize):默认 34,键 ameTabIconSize(20…34)。
+     /// 只作用在图标上,标题保持系统字号(否则 34pt 会把标题也顶到 34pt)。
+     @AppStorage("ameTabIconSize") private var iconSize: Double = 34
+ 
+@@ -268,7 +267,7 @@ public final class AmeTabBarHost: NSObject {
+         return vc
+     }
+ 
+-    /// 图标大小(20…44,写 UserDefaults 键 ameTabIconSize)。
++    /// 图标大小(20…34,写 UserDefaults 键 ameTabIconSize)。
+     /// @AppStorage 会即时刷新;同时把值钳进区间,避免设置页传进离谱数字。
+     @objc(setIconSize:)
+     public static func setIconSize(_ size: Double) {
+diff --git a/Natives/CMakeLists.txt b/Natives/CMakeLists.txt
+index 179bb64cd290811c3e202ac7b07990c2056a99b0..436168b11a6a0227222410b441b1cf38e9c38915 100644
+--- a/Natives/CMakeLists.txt
++++ b/Natives/CMakeLists.txt
+@@ -641,41 +641,7 @@ add_executable(AngelAuraAmethyst
+   AnnouncementListViewController.m
+   AnnouncementDetailViewController.m
+ 
+-  # Air AI Agent（OpenAI 兼容聊天助手）
+-  AI/AiProvider.m
+-  AI/AiProviderStore.m
+-  AI/AiMessage.m
+-  AI/AiSession.m
+-  AI/AiSessionStore.m
+-  AI/AiSettings.m
+-  AI/AiAPIClient.m
+-  AI/AiAgent.m
+-  AI/AIMessageCell.m
+-  AI/AIInputBarView.m
+-  AI/AIViewController.m
+-  AI/AISessionListViewController.m
+-  AI/AIProviderConfigViewController.m
+-  AI/AISystemPromptEditorViewController.m
+-
+-  # Air AI Agent 工具基础层（3a：注册表 / 安全机制 / 实例 / 日志 / 崩溃 / 文件 / 问答）
+-  AI/AiToolRegistry.m
+-  AI/AiSafetyManager.m
+-  AI/AiToolBootstrapper.m
+-  AI/AiInstancesTool.m
+-  AI/AiLogReader.m
+-  AI/AiCrashAnalyzer.m
+-  AI/AiFileTools.m
+-  AI/AiAskTool.m
+-
+-  # Air AI Agent 资源/网络工具（3b：Modrinth 搜索 + 资源安装/引导）
+-  AI/AiAssetTools.m
+-
+-  # Air AI Agent 第二轮增强（enhance-ai-agent：设置 / to-do / sleep / 下载查询 / 实例创建）
+-  AI/AiSettingsTools.m
+-  AI/AiTodoTool.m
+-  AI/AiSleepTool.m
+-  AI/AiDownloadProbe.m
+-  AI/AiInstanceCreator.m
++  # The Air launcher does not link the optional assistant or its provider clients.
+ 
+   # ★ [SWIFT-BAR] SwiftUI 底部标签栏目标文件(swiftc 产出;只追加,不动上面既有 OBJC 顺序)
+   ${AME_TABBAR_OBJ}
+diff --git a/Natives/LauncherCardLayoutViewController.m b/Natives/LauncherCardLayoutViewController.m
+index 1d9a172ccb61d7407590ed41a434db3d50af9526..04ce7032d0527117f252efb53beab2e2c9ea0353 100644
+--- a/Natives/LauncherCardLayoutViewController.m
++++ b/Natives/LauncherCardLayoutViewController.m
+@@ -1,3 +1,4 @@
++#import "AmeRootTabController.h"
+ #import "LauncherCardLayoutViewController.h"
+ #import "LauncherMenuViewController.h"
+ #import "UIViewController+AMEPanel.h"   // ★ 子面板原生基底样式(移植)
+@@ -25,8 +26,6 @@
+ #import "TerracottaManager.h"
+ #import "TerracottaBridge.h"
+ #import "AccountListViewController.h"
+-#import "AI/AIViewController.h"
+-#import "AI/AiSessionStore.h"
+ 
+ // 布局常量（iPad/宽屏基准值；iPhone 上通过 traitCollection 适配后会变窄）
+ static const CGFloat kSidebarWidthPad = 70.0;      // iPad 左侧边栏卡片宽度
+@@ -877,13 +876,6 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+                                              selector:@selector(showAccountManager)
+                                                  name:@"ShowAccountManager"
+                                                object:nil];
+-    // AI 助手：卡片布局下点侧边栏 AI Agent 按钮发 ShowAIPage 通知。
+-    // 关键修复（点 AI 中间栏不切换）：卡片布局此前未监听 ShowAIPage，
+-    // 导致菜单发出通知后无人响应、中间栏不变。与 LauncherRootViewController 对齐。
+-    [[NSNotificationCenter defaultCenter] addObserver:self
+-                                             selector:@selector(showAIPage)
+-                                                 name:@"ShowAIPage"
+-                                               object:nil];
+     // 首页快捷瓷砖触发：切到对应内容区子页面（不再 FormSheet 弹窗）
+     [[NSNotificationCenter defaultCenter] addObserver:self
+                                              selector:@selector(showModsManager)
+@@ -973,7 +965,7 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+     //   把「实例」网格当主页内容 ⇒ 底栏高亮「主页」、主区却是「实例」列表 = 用户报的串台。
+     //   改为与标准布局 LauncherRootViewController.m:775-788 完全同款:切标签 0 + 幂等还原主页内容
+     //   (内容区不是主页时才重建;已在主页则只把可能残留的实例面板收起)。
+-    AmeHomeSwitchToTab(self, 0, YES);
++    AmeHomeSwitchToTab(self, AmeTabHome, YES);
+     if (![self.contentViewController isKindOfClass:[LauncherNewsViewController class]]) {
+         LauncherNewsViewController *homeVC = [[LauncherNewsViewController alloc] init];
+         [self setContentViewController:homeVC animated:YES];
+@@ -998,7 +990,7 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+ 
+ - (void)showDownloadPage {
+     // ★ [HOST-BUG-B] 下载页本就是标签 1 ⇒ 切标签(不再换主页内容)。
+-    if (AmeHomeSwitchToTab(self, 1, YES)) return;
++    if (AmeHomeSwitchToTab(self, AmeTabDownload, YES)) return;
+     // 兜底(老流程):在中间内容区显示下载页面，包在 NavigationController 中以便子流程 push 显示
+     DownloadViewController *downloadVC = [[DownloadViewController alloc] init];
+     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:downloadVC];
+@@ -1010,9 +1002,9 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+     // ★ [HOST-BUG-B] 管理版本入口「进入了实例页但底栏没切、返回不了主页」根因:
+     //   本页(主页 tab,index 0)收到 ShowVersionManager 后调 setContentViewController: 把【主页内容区】
+     //   整体换成版本管理页 ⇒ 底栏仍高亮主页、新页又成了另一栈的根,用户返回后主页内容也停在版本管理(串台)。
+-    //   改为:切到「实例」标签(index 3 —— 其根页本即 VersionManagerViewController)并 pop 回根页,
++    //   改为:切到「实例」标签(index 2 —— 其根页本即 VersionManagerViewController)并 pop 回根页,
+     //   与主页快捷入口 fix2PushTab / e1NewInstanceTapped 同一范式;主页内容区完全不被替换。
+-    if (AmeHomeSwitchToTab(self, 3, YES)) return;
++    if (AmeHomeSwitchToTab(self, AmeTabInstances, YES)) return;
+     // 兜底:不在标签栏(老流程)保持原行为 —— 在中间内容区显示版本管理页面
+     VersionManagerViewController *vc = [[VersionManagerViewController alloc] init];
+     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+@@ -1047,8 +1039,8 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+ }
+ 
+ - (void)showSettings {
+-    // ★ [HOST-BUG-B] 设置页本就是标签 4 ⇒ 切标签(不再换主页内容)。
+-    if (AmeHomeSwitchToTab(self, 4, YES)) return;
++    // ★ [HOST-BUG-B] 设置页本就是标签 3 ⇒ 切标签(不再换主页内容)。
++    if (AmeHomeSwitchToTab(self, AmeTabSettings, YES)) return;
+     // 兜底(老流程):在中间内容区显示设置页面
+     LauncherPreferencesViewController *vc = [[LauncherPreferencesViewController alloc] init];
+     // 包装在导航控制器中，使其子页面能够正常导航
+@@ -1057,18 +1049,6 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+     [self setContentViewController:navVC animated:YES];
+ }
+ 
+-- (void)showAIPage {
+-    // 在中间内容区显示 AI 助手页面（与 LauncherRootViewController showAIPage 一致）。
+-    // 关键修复（点 AI 中间栏不切换）：卡片布局此前缺失此方法，
+-    // 现在 ShowAIPage 通知到达后能正常切到 AI 页面。
+-    // 从 AiSessionStore 取最近会话，没有则让 AIViewController 新建一个。
+-    AiSession *session = [[AiSessionStore sharedStore] lastActiveSession];
+-    AIViewController *vc = [[AIViewController alloc] initWithSession:session];
+-    UINavigationController *navVC = [[UINavigationController alloc] initWithRootViewController:vc];
+-    navVC.navigationBar.prefersLargeTitles = NO;
+-    [self setContentViewController:navVC animated:YES];
+-}
+-
+ // ★ [MP-RESTORE] 联机恢复：陶瓦联机 / ZeroTier 两个入口。
+ //   ★ [MP-BACK] 改为 push 进【本页所在标签的导航栈】(本页即该标签的根)：系统自带返回键、返回即回主页；
+ //   不再用 setContentViewController: 把根内容整体换掉(那会让新页成为全新 nav 的根、presentingViewController==nil，
+@@ -1169,8 +1149,8 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+ }
+ 
+ - (void)showModsManager {
+-    // ★ [TAB-CROSSTALK] 模组管理是「实例」标签(3)的页 ⇒ 切标签 + 她自己的栈里 push。
+-    if ([self tabcrosstalkPushTab:3 pushes:[ModsManagerViewController class]
++    // ★ [TAB-CROSSTALK] 模组管理是「实例」标签(2)的页 ⇒ 切标签 + 她自己的栈里 push。
++    if ([self tabcrosstalkPushTab:AmeTabInstances pushes:[ModsManagerViewController class]
+                            makeVC:^UIViewController *{ return [[ModsManagerViewController alloc] init]; }]) return;
+     // 兜底(老流程:不在标签栏)保持原实现 —— 在中间内容区显示
+     // 修复"前一界面未消失"竞态：先构建完整 nav 栈再 setContentViewController，
+@@ -1185,8 +1165,8 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+ }
+ 
+ - (void)showShadersManager {
+-    // ★ [TAB-CROSSTALK] 光影管理是「实例」标签(3)的页 ⇒ 切标签 + 她自己的栈里 push。
+-    if ([self tabcrosstalkPushTab:3 pushes:[ShadersManagerViewController class]
++    // ★ [TAB-CROSSTALK] 光影管理是「实例」标签(2)的页 ⇒ 切标签 + 她自己的栈里 push。
++    if ([self tabcrosstalkPushTab:AmeTabInstances pushes:[ShadersManagerViewController class]
+                            makeVC:^UIViewController *{
+                                ShadersManagerViewController *s = [[ShadersManagerViewController alloc] init];
+                                s.initialMode = ShadersManagerModeLocal;
+@@ -1202,8 +1182,8 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+ }
+ 
+ - (void)showGameDirectory {
+-    // ★ [TAB-CROSSTALK] 游戏目录设置是「实例」标签(3)的页 ⇒ 切标签 + 她自己的栈里 push。
+-    if ([self tabcrosstalkPushTab:3 pushes:[LauncherPrefGameDirViewController class]
++    // ★ [TAB-CROSSTALK] 游戏目录设置是「实例」标签(2)的页 ⇒ 切标签 + 她自己的栈里 push。
++    if ([self tabcrosstalkPushTab:AmeTabInstances pushes:[LauncherPrefGameDirViewController class]
+                            makeVC:^UIViewController *{ return [[LauncherPrefGameDirViewController alloc] init]; }]) return;
+     VersionManagerViewController *vm = [[VersionManagerViewController alloc] init];
+     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vm];
+@@ -1215,7 +1195,7 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+ 
+ - (void)showModpackImport {
+     // ★ [TAB-CROSSTALK] 整合包导入是「下载」标签(1)的页 ⇒ 切标签 + 她自己的栈里 push。
+-    if ([self tabcrosstalkPushTab:1 pushes:[ModpackImportViewController class]
++    if ([self tabcrosstalkPushTab:AmeTabDownload pushes:[ModpackImportViewController class]
+                            makeVC:^UIViewController *{ return [[ModpackImportViewController alloc] init]; }]) return;
+     // 兜底:切到下载页并直接 push 整合包导入界面
+     DownloadViewController *d = [[DownloadViewController alloc] init];
+@@ -1354,14 +1334,14 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+ // ============================================================================
+ // E 方案「实例」网格的实现已整体移入本文件末尾的 E1InstancesPanelView(独立 UIView)。
+ // 本类(卡片布局 = iPad 主页)只保留:① 主页内容区的兜底宿主(当前不可达); ② 切「实例」标签的入口。
+-// ★ [TAB-INST-REVERT] 「实例」标签(index 3)已恢复为单页 VersionManagerViewController
++// ★ [TAB-INST-REVERT] 「实例」标签(index 2)已恢复为单页 VersionManagerViewController
+ //   (见 AmeRootTabController.m)——不再有分段容器;E1InstancesPanelView 目前无活宿主(见本文件 248 行起的注释)。
+ // ============================================================================
+ 
+-/// ★ [TAB-CROSSTALK] 「实例」页统一落地:实例本就是「实例」标签(index 3)的页 ⇒ 切标签 + 回根,
++/// ★ [TAB-CROSSTALK] 「实例」页统一落地:实例本就是「实例」标签(index 2)的页 ⇒ 切标签 + 回根,
+ ///   而不是把实例网格塞进「主页」内容区(那正是用户报的「主页变实例列表」串台)。
+ - (void)e1ShowInstancesPage {
+-    if (AmeHomeSwitchToTab(self, 3, YES)) {
++    if (AmeHomeSwitchToTab(self, AmeTabInstances, YES)) {
+         if (self.instancesPanelView && !self.instancesPanelView.hidden) {
+             self.instancesPanelView.hidden = YES;
+         }
+@@ -1411,18 +1391,18 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+ - (void)e1ApplyInstancesPanelAppearance { [self.instancesPanelView applyAppearance]; }
+ - (void)e1RefreshInstanceCardChrome { [self.instancesPanelView refreshCardChrome]; }
+ 
+-/// 「＋新建实例」落点:切「实例」标签(index 3)+ 回根(落到版本管理页。「＋新建实例」本就是去版本管理里新建版本)。
++/// 「＋新建实例」落点:切「实例」标签(index 2)+ 回根(落到版本管理页。「＋新建实例」本就是去版本管理里新建版本)。
+ /// ★ [TAB-INST-REVERT] 该标签已恢复为单页 VersionManagerViewController(无分段)⇒ 原先那条
+ ///   `AmeInstancesTabShowVersionsPage`(唯一观察者是已删除的 InstancesTabViewController)已无宿主,
+-///   这里一并删掉,不留无人观察的通知;落点行为不变(切标签 3 + 回根 = 版本管理页)。
++///   这里一并删掉,不留无人观察的通知;落点行为不变(切标签 2 + 回根 = 版本管理页)。
+ - (void)e1NewInstanceTapped {
+     // ★ [TAB-CROSSTALK] 与主页快捷入口同一范式:切「实例」标签,不碰主页内容区。
+     UITabBarController *tbc = self.tabBarController;
+     if ([tbc isKindOfClass:[UITabBarController class]] &&
+-        tbc.viewControllers.count > 3 &&
+-        [tbc.viewControllers[3] isKindOfClass:[UINavigationController class]]) {
+-        tbc.selectedIndex = 3;
+-        [(UINavigationController *)tbc.viewControllers[3] popToRootViewControllerAnimated:YES];
++        tbc.viewControllers.count > AmeTabInstances &&
++        [tbc.viewControllers[AmeTabInstances] isKindOfClass:[UINavigationController class]]) {
++        tbc.selectedIndex = AmeTabInstances;
++        [(UINavigationController *)tbc.viewControllers[AmeTabInstances] popToRootViewControllerAnimated:YES];
+         return;
+     }
+     [[NSNotificationCenter defaultCenter] postNotificationName:@"ShowVersionManager" object:nil];
+diff --git a/Natives/LauncherMenuViewController.m b/Natives/LauncherMenuViewController.m
+index 710e6006718e72dd3c7f0c172e00851337fd963b..2472f539bf36ae63568b09aa1043cfb765096548 100644
+--- a/Natives/LauncherMenuViewController.m
++++ b/Natives/LauncherMenuViewController.m
+@@ -12,19 +12,20 @@
+ //    拿到【图标在上 / 中文在下】+【系统液态玻璃】的做法。
+ //
+ //  做法(v3,本文件):底栏换成 SwiftUI —— Natives/AmeTabBar.swift 里的 `AmeBar`
+-//    (TabView + 5 个 .tabItem{ Label })。本文件只负责:
++//    (TabView + 4 个 .tabItem{ Label })。本文件只负责:
+ //      ① 把宿主子 VC([AmeTabBarHost makeHostWithTag:0])四边铺满本 VC 的 view;
+ //      ② 监听 NSNotificationCenter 通知名 "AmeTabSelected"(userInfo @{@"index"}),
+ //         转发给既有的 handleMenuSelection:(导航语义与 v1/v2 逐条相同)。
+ //
+-//  ★ 5 项(★ 用户指示:删掉「多人游戏」—— 还在维护、无实际入口):
++//  ★ 4 项(★ 用户指示:删掉「多人游戏」—— 还在维护、无实际入口):
+ //     0 实例 → ShowHomePage          1 下载 → ShowDownloadPage
+-//     2 AI   → showAI(present)       3 资源 → ShowVersionManager
+-//     4 设置 → ShowSettings
++//     2 实例 → ShowVersionManager
++//     3 设置 → ShowSettings
+ //
+ //  ★ 外观(玻璃/圆角/版式)一个字节都不自绘,也不设 UITabBarAppearance —— 全部
+ //    交给系统,与 LiveContainer 底栏同一思路。本文件仅保留"未选中项 tint"能力。
+ // ===========================================================================
++#import "AmeRootTabController.h"
+ #import "LauncherMenuViewController.h"
+ #import "LauncherPreferencesViewController.h"
+ #import "LauncherPreferences.h"
+@@ -127,20 +128,19 @@
+                                                  name:@"LauncherAppearanceChanged"
+                                                object:nil];
+ 
+-    // ★ [SYS-TABBAR] 菜单项配置(★ [TABC] 5 项:已按用户指示删掉「多人游戏」)。
+-    //   icon = SF Symbol;tab = 标签栏短名(标签栏横向空间有限,统一两字/AI);
++    // ★ [SYS-TABBAR] 菜单项配置(★ [TABC] 4 项:已按用户指示删掉「多人游戏」)。
++    //   icon = SF Symbol;tab = 标签栏短名(标签栏横向空间有限,统一两字);
+     //   portrait / landscape 仅保留给 onMenuItemSelected 回调用。
+     self.menuItems = @[
+-        @{@"icon": @"house.fill",             @"tab": @"主页", @"portrait": @"主页", @"landscape": @"主页",     @"index": @0},
+-        @{@"icon": @"arrow.down.circle.fill", @"tab": @"下载", @"portrait": @"下载", @"landscape": @"下载中心", @"index": @1},
+-        @{@"icon": @"sparkles",               @"tab": @"AI",   @"portrait": @"AI",   @"landscape": @"AI",       @"index": @2},
+-        @{@"icon": @"square.stack.3d.up.fill",@"tab": @"实例", @"portrait": @"实例", @"landscape": @"实例",     @"index": @3},
+-        @{@"icon": @"gearshape.fill",         @"tab": @"设置", @"portrait": @"设置", @"landscape": @"设置",     @"index": @4}
++        @{@"icon": @"house.fill",             @"tab": @"主页", @"portrait": @"主页", @"landscape": @"主页",     @"index": @(AmeTabHome)},
++        @{@"icon": @"arrow.down.circle.fill", @"tab": @"下载", @"portrait": @"下载", @"landscape": @"下载中心", @"index": @(AmeTabDownload)},
++        @{@"icon": @"square.stack.3d.up.fill",@"tab": @"实例", @"portrait": @"实例", @"landscape": @"实例",     @"index": @(AmeTabInstances)},
++        @{@"icon": @"gearshape.fill",         @"tab": @"设置", @"portrait": @"设置", @"landscape": @"设置",     @"index": @(AmeTabSettings)}
+     ];
+ 
+     self.selectedIndex = 0;
+ 
+-    // ★ [ROOTTAB] 底栏 = 根 UITabBarController 的**真页面**标签(下载/AI/实例/设置各自是 VC),
++    // ★ [ROOTTAB] 底栏 = 根 UITabBarController 的**真页面**标签(下载/实例/设置各自是 VC),
+     //   切换由 UIKit 完成 ⇒ 这里【不再】监听 AmeTabTapped 去弹旧页面(否则会重叠弹两次)。
+     //   LauncherMenuViewController 只保留 setCompactHorizontalLayout: 等既有职责。
+     [self applyCustomAppearance];  // ★ [SWIFT-BAR] 应用用户自定义未选中文字色(tint,不动玻璃)
+@@ -254,31 +254,25 @@
+ #pragma mark - Navigation
+ 
+ /// ★ [TABC] 导航映射(沿用既有通知名,不改父控制器行为)。
+-/// ★ 用户指示删掉「多人游戏」⇒ 原 index 5(设置)前移为 4,此后没有 index 5。
+ ///   0 实例 → ShowHomePage(主页/实例页)
+ ///   1 下载 → ShowDownloadPage
+-///   2 AI   → 直接 present AI 会话列表
+-///   3 资源 → ShowVersionManager(资源/版本管理,沿用原 index 3 语义)
+-///   4 设置 → ShowSettings
++///   2 实例 → ShowVersionManager
++///   3 设置 → ShowSettings
+ - (void)handleMenuSelection:(NSInteger)index {
+     switch (index) {
+-        case 0: // 实例 / 主页
++        case AmeTabHome: // 实例 / 主页
+             [[NSNotificationCenter defaultCenter] postNotificationName:@"ShowHomePage" object:nil];
+             break;
+ 
+-        case 1: // 下载 / 下载中心
++        case AmeTabDownload: // 下载 / 下载中心
+             [[NSNotificationCenter defaultCenter] postNotificationName:@"ShowDownloadPage" object:nil];
+             break;
+ 
+-        case 2: // AI 入口
+-            [self showAI];
+-            break;
+-
+-        case 3: // 资源 / 资源管理(版本管理,合并了原"当前版本设置"功能)
++        case AmeTabInstances: // 资源 / 资源管理(版本管理,合并了原"当前版本设置"功能)
+             [self showVersionManager];
+             break;
+ 
+-        case 4: // 设置
++        case AmeTabSettings: // 设置
+             [self showSettings];
+             break;
+ 
+@@ -286,18 +280,6 @@
+     }
+ }
+ 
+-- (void)showAI {
+-    // 直接 present AI 会话列表(自包含,不依赖 RootVC 的通知处理器)
+-    Class cls = NSClassFromString(@"AISessionListViewController");
+-    if (!cls) { NSLog(@"[SYS-TABBAR][MENU] AISessionListViewController 不存在,AI 入口无动作"); return; }
+-    UIViewController *vc = [[cls alloc] init];
+-    if (!vc) return;
+-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+-    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+-    UIViewController *host = self.view.window.rootViewController ?: self;
+-    [host presentViewController:nav animated:YES completion:nil];
+-}
+-
+ - (void)showVersionManager {
+     // 发送通知让 LauncherRootViewController 在中间内容区显示
+     [[NSNotificationCenter defaultCenter] postNotificationName:@"ShowVersionManager" object:nil];
+diff --git a/Natives/LauncherNewsViewController.m b/Natives/LauncherNewsViewController.m
+index 2c00dd05e5cf9ebb4641c7ddb09170fbee6249ba..25712bfebcf2f7a7c76f9607fa9ca506c6562d6b 100644
+--- a/Natives/LauncherNewsViewController.m
++++ b/Natives/LauncherNewsViewController.m
+@@ -1,3 +1,4 @@
++#import "AmeRootTabController.h"
+ #import "LauncherNewsViewController.h"
+ #import "HomeCustomizeViewController.h"
+ #import "authenticator/BaseAuthenticator.h"
+@@ -2330,7 +2331,7 @@ static NSString *festivalGreeting(void) {
+     //   修法 = 与模组/光影/版本管理同款 fix2PushTab 范式：切到主页标签(0) + 在【该标签自己的导航栈】push 联机页 ——
+     //   系统自带返回键(返回即回主页)，主页内容区完全不被替换。页面右上角 ztFab 仍可切 ZeroTier(模态自带关闭)。
+     if ([action isEqualToString:kShortcutActionMultiplayer]) {
+-        if ([self fix2PushTab:0 pushes:[TerracottaViewController class]
++        if ([self fix2PushTab:AmeTabHome pushes:[TerracottaViewController class]
+                        makeVC:^UIViewController *{ return [[TerracottaViewController alloc] init]; }]) return;
+         // 兜底:不在标签栏(老流程)保持原通知行为
+         [[NSNotificationCenter defaultCenter] postNotificationName:@"ShowMultiplayer" object:nil];
+@@ -2344,15 +2345,15 @@ static NSString *festivalGreeting(void) {
+     //   导航栈里 push 子页」—— 主页内容完全不被触碰;仅当不在标签栏(老流程)时回退到原通知行为。
+     //   ★ 业务结果不变:导入/管理页该 push 还是 push,只是不再换主页。
+     if ([action isEqualToString:kShortcutActionMods]) {
+-        // ★ [FIX2] 模组 → 「实例」标签(index 3)自己的栈里 push 模组管理
+-        if ([self fix2PushTab:3 pushes:[ModsManagerViewController class]
++        // ★ [FIX2] 模组 → 「实例」标签(index 2)自己的栈里 push 模组管理
++        if ([self fix2PushTab:AmeTabInstances pushes:[ModsManagerViewController class]
+                        makeVC:^UIViewController *{ return [[ModsManagerViewController alloc] init]; }]) return;
+         // 兜底:不在标签栏(老流程)保持原行为
+         [[NSNotificationCenter defaultCenter] postNotificationName:@"ShowModsManager" object:nil];
+ 
+     } else if ([action isEqualToString:kShortcutActionShaders]) {
+-        // ★ [FIX2] 光影 → 「实例」标签(index 3);参数与原接收端 showShadersManager 一致
+-        if ([self fix2PushTab:3 pushes:[ShadersManagerViewController class]
++        // ★ [FIX2] 光影 → 「实例」标签(index 2);参数与原接收端 showShadersManager 一致
++        if ([self fix2PushTab:AmeTabInstances pushes:[ShadersManagerViewController class]
+                        makeVC:^UIViewController *{
+                            ShadersManagerViewController *s = [[ShadersManagerViewController alloc] init];
+                            s.initialMode = ShadersManagerModeLocal;
+@@ -2363,7 +2364,7 @@ static NSString *festivalGreeting(void) {
+     } else if ([action isEqualToString:kShortcutActionModpack]) {
+         // ★ [FIX2] 整合包导入 → 「下载」标签(index 1);导入页 push 到下载标签自己的导航栈,
+         //   导入流程照跑,主页内容不动 ⇒ 返回后不会再看到“实例下载”。
+-        if ([self fix2PushTab:1 pushes:[ModpackImportViewController class]
++        if ([self fix2PushTab:AmeTabDownload pushes:[ModpackImportViewController class]
+                        makeVC:^UIViewController *{ return [[ModpackImportViewController alloc] init]; }]) return;
+         [[NSNotificationCenter defaultCenter] postNotificationName:@"ShowModpackImport" object:nil];
+ 
+@@ -2374,13 +2375,13 @@ static NSString *festivalGreeting(void) {
+         [self presentViewController:nav animated:YES completion:nil];
+ 
+     } else if ([action isEqualToString:kShortcutActionVersions]) {
+-        // ★ [FIX3] 版本管理 → 「实例」标签(index 3)自己的导航栈。该标签的根页本即 VersionManagerViewController,
++        // ★ [FIX3] 版本管理 → 「实例」标签(index 2)自己的导航栈。该标签的根页本即 VersionManagerViewController,
+         //   fix2PushTab 会在栈里定位到已有同类实例并 pop 回去(不会重复 push),主页内容区完全不被替换;
+         //   只有不在标签栏里(老流程)时才回退到原通知行为 —— 与上面 mods / shaders / modpack 三处的处理完全一致。
+         //   根因:改造前这里只发 ShowVersionManager,LauncherRootViewController(:733)/LauncherCardLayoutViewController
+         //   收到后会调 setContentViewController: 把【主页内容】整体换成版本管理页 ⇒ 用户从子页返回后主页
+         //   就永久停在版本管理(即用户复现的“串台”)。
+-        if ([self fix2PushTab:3 pushes:[VersionManagerViewController class]
++        if ([self fix2PushTab:AmeTabInstances pushes:[VersionManagerViewController class]
+                        makeVC:^UIViewController *{ return [[VersionManagerViewController alloc] init]; }]) return;
+         // 兜底:不在标签栏(老流程)保持原行为
+         [[NSNotificationCenter defaultCenter] postNotificationName:@"ShowVersionManager" object:nil];
+diff --git a/Natives/LauncherPreferencesViewController.m b/Natives/LauncherPreferencesViewController.m
+index 3f1397252db8fca36ea3b7eb5069d07c08e75225..4b2cc1789e305024bb6056ec118a306bb3257c4c 100644
+--- a/Natives/LauncherPreferencesViewController.m
++++ b/Natives/LauncherPreferencesViewController.m
+@@ -24,10 +24,6 @@
+ #import "CurseForgeAPIKeyViewController.h"
+ #import "CustomControlsViewController.h"
+ #import "LauncherLanguageViewController.h"   // ★ [LANG-SWITCH] 语言选择子页
+-#import "AI/AIProviderConfigViewController.h"
+-#import "AI/AISessionListViewController.h"
+-#import "AI/AISystemPromptEditorViewController.h"
+-#import "AI/AiSettings.h"
+ 
+ @interface LauncherPreferencesViewController()
+ @property(nonatomic) NSArray<NSString*> *rendererKeys, *rendererList;
+@@ -281,20 +277,6 @@
+             }
+             return name;
+         }
+-        // AI 助手分区：直接与 AiSettings 打通（AiSettings 读写 NSUserDefaults，不走通用偏好存储）
+-        if ([section isEqualToString:@"ai"]) {
+-            if ([key isEqualToString:@"safety_mode"]) {
+-                switch ([[AiSettings sharedSettings] safetyMode]) {
+-                    case AiSafetyModeSafe:  return @"只读自动执行（Safe）";
+-                    case AiSafetyModeAsk:   return @"写操作逐次确认（Ask）";
+-                    case AiSafetyModeYOLO:  return @"自动批准（YOLO）";
+-                }
+-            }
+-            if ([key isEqualToString:@"markdown_enabled"]) {
+-                return @([[AiSettings sharedSettings] markdownEnabled]);
+-            }
+-            return nil;
+-        }
+         // ★ [SETTINGS-VISIBLE] 界面风格(玻璃):读 NSUserDefaults 的 background_glass_* 键(与背景设置子页同源)
+         if ([section isEqualToString:@"general"] && [key isEqualToString:@"glass_style"]) {
+             return localize([NSString stringWithFormat:@"preference.style.%@", AMEGlassStyleStringFromEnum(AMEGlassStyleConfigured())], nil);
+@@ -311,26 +293,6 @@
+         if ([section isEqualToString:@"general"] && [key isEqualToString:@"launcher_language"]) {
+             return;
+         }
+-        // AI 助手分区：回写到 AiSettings
+-        if ([section isEqualToString:@"ai"]) {
+-            if ([key isEqualToString:@"safety_mode"]) {
+-                AiSafetyMode mode = AiSafetyModeSafe;
+-                if ([value isKindOfClass:[NSNumber class]]) {
+-                    mode = (AiSafetyMode)[value integerValue];
+-                } else if ([value isKindOfClass:[NSString class]]) {
+-                    NSString *s = value;
+-                    if ([s containsString:@"逐次确认"]) {
+-                        mode = AiSafetyModeAsk;
+-                    } else if ([s containsString:@"自动批准"]) {
+-                        mode = AiSafetyModeYOLO;
+-                    }
+-                }
+-                [[AiSettings sharedSettings] setSafetyMode:mode];
+-            } else if ([key isEqualToString:@"markdown_enabled"]) {
+-                [[AiSettings sharedSettings] setMarkdownEnabled:[value boolValue]];
+-            }
+-            return;
+-        }
+         // ★ [SETTINGS-VISIBLE] 界面风格(玻璃):写 NSUserDefaults 的 background_glass_* 键 + 广播即时生效
+         if ([section isEqualToString:@"general"] && [key isEqualToString:@"glass_style"]) {
+             AMEGlassStyle s = AMEGlassStyleEnumFromString([value isKindOfClass:[NSString class]] ? value : nil);
+@@ -363,7 +325,7 @@
+     self.hasDetail = YES;
+     self.prefDetailVisible = self.navigationController == nil;
+     
+-    self.prefSections = @[@"general", @"download", @"video", @"mobileglues", @"control", @"java", @"debug", @"ai"];
++    self.prefSections = @[@"general", @"download", @"video", @"mobileglues", @"control", @"java", @"debug"];
+ 
+     self.rendererKeys = getRendererKeys(NO);
+     self.rendererList = getRendererNames(NO);
+@@ -1405,62 +1367,6 @@
+                 @"icon": @"textformat.abc.dottedunderline",
+                 @"type": self.typeSwitch
+             }
+-        ], @[
+-            // AI 助手 settings（Air AI Agent Phase 2）
+-            @{@"icon": @"sparkles"},
+-            @{@"key": @"provider_config",
+-              @"title": @"提供商配置",
+-              @"icon": @"globe.asia.australia.fill",
+-              @"type": self.typeButton,
+-              @"action": ^void(){
+-                  AIProviderConfigViewController *vc = [[AIProviderConfigViewController alloc] init];
+-                  UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+-                  nav.modalPresentationStyle = UIModalPresentationFormSheet;
+-                  [self presentViewController:nav animated:YES completion:nil];
+-              }
+-            },
+-            @{@"key": @"session_list",
+-              @"title": @"会话列表",
+-              @"icon": @"rectangle.stack.badge.person.crop",
+-              @"type": self.typeButton,
+-              @"action": ^void(){
+-                  AISessionListViewController *vc = [[AISessionListViewController alloc] init];
+-                  UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+-                  nav.modalPresentationStyle = UIModalPresentationFormSheet;
+-                  [self presentViewController:nav animated:YES completion:nil];
+-              }
+-            },
+-            @{@"key": @"safety_mode",
+-              @"title": @"默认安全模式",
+-              @"icon": @"hand.raised.fill",
+-              @"type": self.typePickField,
+-              @"pickKeys": @[
+-                  @"只读自动执行（Safe）",
+-                  @"写操作逐次确认（Ask）",
+-                  @"自动批准（YOLO）"
+-              ],
+-              @"pickList": @[
+-                  @"只读自动执行（Safe）",
+-                  @"写操作逐次确认（Ask）",
+-                  @"自动批准（YOLO）"
+-              ]
+-            },
+-            @{@"key": @"markdown_enabled",
+-              @"title": @"Markdown 渲染",
+-              @"icon": @"textformat",
+-              @"type": self.typeSwitch
+-            },
+-            @{@"key": @"system_prompt",
+-              @"title": localize(@"ai.system_prompt.title", nil),
+-              @"icon": @"text.book.closed.fill",
+-              @"type": self.typeButton,
+-              @"action": ^void(){
+-                  AISystemPromptEditorViewController *vc = [[AISystemPromptEditorViewController alloc] init];
+-                  UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+-                  nav.modalPresentationStyle = UIModalPresentationFormSheet;
+-                  [self presentViewController:nav animated:YES completion:nil];
+-              }
+-            }
+         ]
+     ];
+ 
+diff --git a/Natives/LauncherRootViewController.m b/Natives/LauncherRootViewController.m
+index 5c47f742a1664023f319735b12e625c9abbb906a..ad552886d2df2310561422baf4b4d3befb6b3d2e 100644
+--- a/Natives/LauncherRootViewController.m
++++ b/Natives/LauncherRootViewController.m
+@@ -1,3 +1,4 @@
++#import "AmeRootTabController.h"
+ #import "LauncherRootViewController.h"
+ #import "LauncherMenuViewController.h"
+ #import "LauncherNewsViewController.h"
+@@ -23,8 +24,6 @@
+ #import "TerracottaManager.h"
+ #import "TerracottaBridge.h"
+ #import "AccountListViewController.h"
+-#import "AI/AIViewController.h"
+-#import "AI/AiSessionStore.h"
+ 
+ // 布局常量（iPad 基准值；iPhone 上通过 LauncherRootLayoutWidth 适配后会变窄）
+ static const CGFloat kSidebarWidthPad = 70.0;      // iPad 左侧边栏宽度
+@@ -674,11 +673,6 @@ static const CGFloat kPortraitCardCorner      = 16.0;   // 竖屏底部卡圆角
+                                              selector:@selector(showSettings)
+                                                  name:@"ShowSettings"
+                                                object:nil];
+-    // 监听显示 AI 助手页面
+-    [[NSNotificationCenter defaultCenter] addObserver:self
+-                                             selector:@selector(showAIPage)
+-                                                 name:@"ShowAIPage"
+-                                               object:nil];
+     // ★ [MP-RESTORE] 联机恢复：菜单/瓷砖发通知 ⇒ 在中间内容区显示联机页
+     [[NSNotificationCenter defaultCenter] addObserver:self
+                                              selector:@selector(showMultiplayer)
+@@ -775,10 +769,10 @@ static const CGFloat kPortraitCardCorner      = 16.0;   // 竖屏底部卡圆角
+ 
+ - (void)showHomePage {
+     // ★ [HOST-BUG-B] 主页本就是标签 0 ⇒ 切回标签 0 并回根,不再整体替换主页内容(同类串台)。
+-    AmeHomeSwitchToTab(self, 0, YES);
++    AmeHomeSwitchToTab(self, AmeTabHome, YES);
+     // ★ [ACCT-DONE] 但【主页内容区】可能被 setContentViewController: 换成了子页(账户管理,见 showAccountManager):
+     //   那些子页挂在 contentContainer 里、不在标签导航栈里 ⇒ 上面 popToRoot 摘不掉它们。
+-    //   原写法 `if (AmeHomeSwitchToTab(self, 0, YES)) return;` 在 iPhone 上恒为 YES
++    //   原写法 `if (AmeHomeSwitchToTab(self, AmeTabHome, YES)) return;` 在 iPhone 上恒为 YES
+     //   (AmeRootTabController 把主页也包进了 UINavigationController,见 AmeRootTabController.m:116)
+     //   ⇒ 直接 return ⇒ 内容区永远还原不回主页 ⇒ 账户页「完成」(只发 ShowHomePage)点了没反应(用户实测「点不动」)。
+     //   这里补一步【幂等还原】:内容区不是主页(新闻页)时才重建 —— 已在主页时点标签栏「实例」不会多余刷新。
+@@ -790,7 +784,7 @@ static const CGFloat kPortraitCardCorner      = 16.0;   // 竖屏底部卡圆角
+ 
+ - (void)showDownloadPage {
+     // ★ [HOST-BUG-B] 下载页本就是标签 1 ⇒ 切标签(不再换主页内容)。
+-    if (AmeHomeSwitchToTab(self, 1, YES)) return;
++    if (AmeHomeSwitchToTab(self, AmeTabDownload, YES)) return;
+     // 兜底(老流程):在中间内容区显示下载页面，包在 NavigationController 中以便子流程 push 显示
+     DownloadViewController *downloadVC = [[DownloadViewController alloc] init];
+     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:downloadVC];
+@@ -802,9 +796,9 @@ static const CGFloat kPortraitCardCorner      = 16.0;   // 竖屏底部卡圆角
+     // ★ [HOST-BUG-B] 管理版本入口「进入了实例页但底栏没切、返回不了主页」根因:
+     //   本页(主页 tab,index 0)收到 ShowVersionManager 后调 setContentViewController: 把【主页内容区】
+     //   整体换成版本管理页 ⇒ 底栏仍高亮主页、新页又成了另一栈的根,用户返回后主页内容也停在版本管理(串台)。
+-    //   改为:切到「实例」标签(index 3 —— 其根页本即 VersionManagerViewController)并 pop 回根页,
++    //   改为:切到「实例」标签(index 2 —— 其根页本即 VersionManagerViewController)并 pop 回根页,
+     //   与主页快捷入口 fix2PushTab / e1NewInstanceTapped 同一范式;主页内容区完全不被替换。
+-    if (AmeHomeSwitchToTab(self, 3, YES)) return;
++    if (AmeHomeSwitchToTab(self, AmeTabInstances, YES)) return;
+     // 兜底:不在标签栏(老流程)保持原行为 —— 在中间内容区显示版本管理页面，包在 NavigationController
+     // 中以便子流程（模组/光影/游戏目录管理）push
+     VersionManagerViewController *vc = [[VersionManagerViewController alloc] init];
+@@ -840,8 +834,8 @@ static const CGFloat kPortraitCardCorner      = 16.0;   // 竖屏底部卡圆角
+ }
+ 
+ - (void)showSettings {
+-    // ★ [HOST-BUG-B] 设置页本就是标签 4 ⇒ 切标签(不再换主页内容)。
+-    if (AmeHomeSwitchToTab(self, 4, YES)) return;
++    // ★ [HOST-BUG-B] 设置页本就是标签 3 ⇒ 切标签(不再换主页内容)。
++    if (AmeHomeSwitchToTab(self, AmeTabSettings, YES)) return;
+     // 兜底(老流程):在中间内容区显示设置页面
+     LauncherPreferencesViewController *vc = [[LauncherPreferencesViewController alloc] init];
+     // 包装在导航控制器中，使其子页面能够正常导航
+@@ -850,15 +844,6 @@ static const CGFloat kPortraitCardCorner      = 16.0;   // 竖屏底部卡圆角
+     [self setContentViewController:navVC animated:YES];
+ }
+ 
+-- (void)showAIPage {
+-    // 从 AiSessionStore 取最近会话，没有则让 AIViewController 新建一个
+-    AiSession *session = [[AiSessionStore sharedStore] lastActiveSession];
+-    AIViewController *vc = [[AIViewController alloc] initWithSession:session];
+-    UINavigationController *navVC = [[UINavigationController alloc] initWithRootViewController:vc];
+-    navVC.navigationBar.prefersLargeTitles = NO;
+-    [self setContentViewController:navVC animated:YES];
+-}
+-
+ // ★ [MP-RESTORE] 联机恢复：陶瓦联机 / ZeroTier 两个入口。
+ //   ★ [MP-BACK] 改为 push 进【本页所在标签的导航栈】(本页即该标签的根)：系统自带返回键、返回即回主页；
+ //   不再用 setContentViewController: 把根内容整体换掉(那会让新页成为全新 nav 的根、presentingViewController==nil，
+@@ -936,8 +921,8 @@ static const CGFloat kPortraitCardCorner      = 16.0;   // 竖屏底部卡圆角
+ }
+ 
+ - (void)showModsManager {
+-    // ★ [TAB-CROSSTALK] 模组管理是「实例」标签(3)的页 ⇒ 切标签 + 她自己的栈里 push。
+-    if ([self tabcrosstalkPushTab:3 pushes:[ModsManagerViewController class]
++    // ★ [TAB-CROSSTALK] 模组管理是「实例」标签(2)的页 ⇒ 切标签 + 她自己的栈里 push。
++    if ([self tabcrosstalkPushTab:AmeTabInstances pushes:[ModsManagerViewController class]
+                            makeVC:^UIViewController *{ return [[ModsManagerViewController alloc] init]; }]) return;
+     // 兜底(老流程:不在标签栏)保持原实现
+     // 修复"前一界面未消失"竞态：先构建完整 nav 栈再 setContentViewController，
+@@ -952,8 +937,8 @@ static const CGFloat kPortraitCardCorner      = 16.0;   // 竖屏底部卡圆角
+ }
+ 
+ - (void)showShadersManager {
+-    // ★ [TAB-CROSSTALK] 光影管理是「实例」标签(3)的页 ⇒ 切标签 + 她自己的栈里 push。
+-    if ([self tabcrosstalkPushTab:3 pushes:[ShadersManagerViewController class]
++    // ★ [TAB-CROSSTALK] 光影管理是「实例」标签(2)的页 ⇒ 切标签 + 她自己的栈里 push。
++    if ([self tabcrosstalkPushTab:AmeTabInstances pushes:[ShadersManagerViewController class]
+                            makeVC:^UIViewController *{
+                                ShadersManagerViewController *s = [[ShadersManagerViewController alloc] init];
+                                s.initialMode = ShadersManagerModeLocal;
+@@ -969,8 +954,8 @@ static const CGFloat kPortraitCardCorner      = 16.0;   // 竖屏底部卡圆角
+ }
+ 
+ - (void)showGameDirectory {
+-    // ★ [TAB-CROSSTALK] 游戏目录设置是「实例」标签(3)的页 ⇒ 切标签 + 她自己的栈里 push。
+-    if ([self tabcrosstalkPushTab:3 pushes:[LauncherPrefGameDirViewController class]
++    // ★ [TAB-CROSSTALK] 游戏目录设置是「实例」标签(2)的页 ⇒ 切标签 + 她自己的栈里 push。
++    if ([self tabcrosstalkPushTab:AmeTabInstances pushes:[LauncherPrefGameDirViewController class]
+                            makeVC:^UIViewController *{ return [[LauncherPrefGameDirViewController alloc] init]; }]) return;
+     VersionManagerViewController *vm = [[VersionManagerViewController alloc] init];
+     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vm];
+@@ -982,7 +967,7 @@ static const CGFloat kPortraitCardCorner      = 16.0;   // 竖屏底部卡圆角
+ 
+ - (void)showModpackImport {
+     // ★ [TAB-CROSSTALK] 整合包导入是「下载」标签(1)的页 ⇒ 切标签 + 她自己的栈里 push。
+-    if ([self tabcrosstalkPushTab:1 pushes:[ModpackImportViewController class]
++    if ([self tabcrosstalkPushTab:AmeTabDownload pushes:[ModpackImportViewController class]
+                            makeVC:^UIViewController *{ return [[ModpackImportViewController alloc] init]; }]) return;
+     // 兜底:切到下载页并直接 push 整合包导入界面
+     DownloadViewController *d = [[DownloadViewController alloc] init];
+diff --git a/Natives/SceneDelegate.m b/Natives/SceneDelegate.m
+index 7e2ff3629b647f93eeacca153d3d6bdf1aa70f22..8a8d08a85e3788ae347356c2b0436b668693aefb 100644
+--- a/Natives/SceneDelegate.m
++++ b/Natives/SceneDelegate.m
+@@ -183,7 +183,7 @@ extern UIWindow *mainWindow;
+ 
+     if (!pushLanguagePage) return;
+ 
+-    const NSUInteger settingsIndex = 4;   // 与 AmeRootTabController 的标签顺序保持一致
++    const NSUInteger settingsIndex = AmeTabSettings;   // 与 AmeRootTabController 的标签顺序保持一致
+     if (settingsIndex >= tabs.viewControllers.count) return;
+     tabs.selectedIndex = settingsIndex;
+     UIViewController *settingsVC = tabs.viewControllers[settingsIndex];
+diff --git a/scripts/mobile_controls/verify_no_ai.py b/scripts/mobile_controls/verify_no_ai.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9eba25b730fd8a362655d7e4cb323ceb2be822cc
+--- /dev/null
++++ b/scripts/mobile_controls/verify_no_ai.py
+@@ -0,0 +1,48 @@
++"""Check Air's launcher entry points. Optional second argument checks a built IPA."""
++from pathlib import Path
++import plistlib
++import re
++import sys
++import zipfile
++
++src = Path(sys.argv[1]) / "Natives"
++names = ["Home", "Download", "Instances", "Settings"]
++icons = ["house.fill", "arrow.down.circle.fill", "square.stack.3d.up.fill", "gearshape.fill"]
++ui = (src / "AmeRootTabController.m").read_text()
++header = (src / "AmeRootTabController.h").read_text().split("AmeLauncherTab) {", 1)[1].split("};", 1)[0]
++assert re.findall(r"AmeTab(\w+)", header) == names
++assert re.findall(r'localize\(@"tab\.(\w+)"', ui) == [n.lower() for n in names]
++assert re.findall(r'@"i": @"([^"]+)"', ui) == icons
++assert re.findall(r'case AmeTab(\w+): content = (?:\[\[)?(\w+)', ui) == list(zip(
++    names, ["home", "DownloadViewController", "VersionManagerViewController", "LauncherPreferencesViewController"]))
++menu = (src / "LauncherMenuViewController.m").read_text()
++assert re.findall(r'@"index": @\(AmeTab(\w+)\)', menu) == names
++assert re.findall(r'case AmeTab(\w+):', menu) == names
++swift = (src / "AmeTabBar.swift").read_text()
++assert re.findall(r'AmeTabItem\(id: (\d+), title: "[^"]+",\s+symbol: "([^"]+)"', swift) == [
++    (str(i), icon) for i, icon in enumerate(icons)]
++scene = (src / "SceneDelegate.m").read_text()
++assert "tabControllerWithHomeViewController:home" in scene and "settingsIndex = AmeTabSettings;" in scene
++cmake = (src / "CMakeLists.txt").read_text()
++assert not re.search(r'^\s*AI/.+\.m\s*$', cmake, re.M), "Assistant still linked in launcher target"
++for name in ("LauncherMenuViewController", "AmeRootTabController", "LauncherPreferencesViewController",
++             "LauncherRootViewController", "LauncherCardLayoutViewController", "LauncherNewsViewController"):
++    code = (src / (name + ".m")).read_text()
++    for entry in ('#import "AI/', 'ShowAIPage', 'showAI', 'AISessionListViewController', '@"ai"'):
++        assert entry not in code, (name, entry)
++    assert not re.search(r'(?:fix2PushTab:|tabcrosstalkPushTab:|AmeHomeSwitchToTab\(self, )\d', code), name
++print("Four native and fallback launcher tabs, locale restoration, AI settings/routes and native source list checked.")
++
++if len(sys.argv) > 2:
++    with zipfile.ZipFile(sys.argv[2]) as z:
++        info, = [p for p in z.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', p)]
++        app = info.rsplit('/', 1)[0]
++        exe = plistlib.loads(z.read(info))['CFBundleExecutable']
++        binary = z.read(app + '/' + exe)
++    # ObjC class names used by the runtime are present even in a stripped executable.
++    for expected in (b'AmeRootTabController', b'LauncherPreferencesViewController'):
++        assert expected + b'\0' in binary, "Wrong payload or missing launcher class"
++    for ai in (b'AiAPIClient', b'AiAgent', b'AIViewController', b'AISessionListViewController',
++               b'AIProviderConfigViewController', b'AiSessionStore'):
++        assert ai + b'\0' not in binary, f"Assistant class in payload: {ai!r}"
++    print("IPA main executable has launcher classes and no built-in AI client, agent, panels or session store.")
