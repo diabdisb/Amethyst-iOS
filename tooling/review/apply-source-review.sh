@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Run from exact v9's materialized Air source and only after the v9 patches.
+set -euo pipefail
+tooling="$(cd "$(dirname "$0")" && pwd)"
+test -f Natives/AirModUpdatePlan.h && test -f Natives/AirSceneGate.h
+for patch in \
+    root-ui/profile-ui.patch \
+    graphics/shader-include-length.patch graphics/sdl-gl-init-status.patch \
+    graphics/graphics-context-tls.patch graphics/virgl-egl-types.patch graphics/gl4es-init-retry.patch \
+    native/native-data.patch packs/legacy-pack-safety.patch \
+    mods/legacy-mod-updater.patch mods/mod-metadata.patch input/input-lifecycle.patch \
+    java/java-runtime-account.patch packs/pack-export-identity.patch; do
+    git apply --check "$tooling/$patch"
+    git apply "$tooling/$patch"
+done

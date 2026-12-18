@@ -1,0 +1,536 @@
+diff --git a/Natives/AirPackProfileIdentity.h b/Natives/AirPackProfileIdentity.h
+new file mode 100644
+index 0000000..cd67134
+--- /dev/null
++++ b/Natives/AirPackProfileIdentity.h
+@@ -0,0 +1,29 @@
++#pragma once
++#import <Foundation/Foundation.h>
++
++// A pack's registered game directory is durable; the profile name is editable.
++// Do not use cached display names, a default profile, or shared folders to guess.
++static inline NSString *AirPackOwnedRelativeDirectory(id record) {
++    if (![record isKindOfClass:NSDictionary.class]) return nil;
++    id packID = record[@"id"], directory = record[@"gameDirRelative"];
++    if (![packID isKindOfClass:NSString.class] || ![directory isKindOfClass:NSString.class]) return nil;
++    NSCharacterSet *word = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"];
++    if (![packID length] || [packID rangeOfCharacterFromSet:word.invertedSet].location != NSNotFound) return nil;
++    NSString *expected = [@"./custom_gamedir/" stringByAppendingString:packID];
++    return [directory isEqual:expected] ? expected : nil;
++}
++
++static inline NSString *AirUniqueProfileKeyForPack(id pack, NSDictionary *profiles) {
++    NSString *directory = AirPackOwnedRelativeDirectory(pack);
++    if (!directory) return nil;
++    NSString *found = nil;
++    for (id key in profiles) {
++        id profile = profiles[key];
++        if (![profile isKindOfClass:NSDictionary.class] || ![profile[@"gameDir"] isEqual:directory]) continue;
++        // Count all aliases, even ones that don't identify as modpacks.
++        if (found || ![key isKindOfClass:NSString.class] || ![key length] ||
++            ![profile[@"type"] isEqual:@"modpack"]) return nil;
++        found = key;
++    }
++    return found;
++}
+diff --git a/Natives/LauncherCardLayoutViewController.m b/Natives/LauncherCardLayoutViewController.m
+index 04ce703..8c7facd 100644
+--- a/Natives/LauncherCardLayoutViewController.m
++++ b/Natives/LauncherCardLayoutViewController.m
+@@ -178,11 +178,11 @@ static NSString *E1InstanceSubtitle(NSString *name, NSDictionary *profile) {
+     return version.length ? [NSString stringWithFormat:@"无模组 · %@", version] : @"无模组";
+ }
+ 
+-/// 实例当前渲染器(真实偏好,默认 Metal)—— 用于卡上「Metal」药丸(SPEC §2.1 success 绿)
+-static NSString *E1CurrentRendererName(void) {
+-    NSString *renderer = getPrefObject(@"video.renderer");
+-    if (renderer.length == 0) return @"Metal";
+-    return [renderer capitalizedString];
++// Keep the card label in sync with its own profile, not the last launch.
++static NSString *E1CurrentRendererName(NSDictionary *profile) {
++    id renderer = profile[@"renderer"];
++    if (![renderer isKindOfClass:NSString.class] || ![renderer length]) renderer = getPrefObject(@"video.renderer");
++    return [renderer isKindOfClass:NSString.class] && [renderer length] ? [renderer capitalizedString] : @"Auto";
+ }
+ 
+ // ★ [HOST-BUG-B] 同类入口统一落地:目标页本来就是某个标签的页 ⇒ 切标签(可选回根),
+@@ -1926,7 +1926,7 @@ static const void *kE1InstanceNameKey = &kE1InstanceNameKey;
+     UILabel *title = E1MakeLabel(name, 14.5, UIFontWeightSemibold, E1ColorFG(dark));
+     UILabel *meta  = E1MakeLabel(E1InstanceSubtitle(name, profile), 11.0, UIFontWeightRegular, E1ColorDim(dark));
+ 
+-    UIView *pillRenderer = [self e1PillWithText:E1CurrentRendererName() on:YES dark:dark];
++    UIView *pillRenderer = [self e1PillWithText:E1CurrentRendererName(profile) on:YES dark:dark];
+     NSString *ver = profile[@"lastVersionId"];
+     UIView *pillVersion = [self e1PillWithText:(ver.length ? ver : @"—") on:NO dark:dark];
+     UIStackView *pillRow = [[UIStackView alloc] initWithArrangedSubviews:@[ pillRenderer, pillVersion ]];
+diff --git a/Natives/LauncherRightPanelViewController.m b/Natives/LauncherRightPanelViewController.m
+index 719f4ca..adb350e 100644
+--- a/Natives/LauncherRightPanelViewController.m
++++ b/Natives/LauncherRightPanelViewController.m
+@@ -1378,19 +1378,9 @@ static void *ProgressObserverContext = &ProgressObserverContext;
+             NSDictionary *profile = PLProfiles.current.profiles[profileName];
+             
+             if (profile) {
+-                // 应用渲染器设置
+-                NSString *renderer = profile[@"renderer"] ?: @"auto";
+-                if (![renderer isEqualToString:@"auto"]) {
+-                    setPrefString(@"video.renderer", renderer);
+-                }
+-
+-                // 应用图形 API 设置（MC 26.2+ 游戏内 OpenGL/Vulkan 切换）
+-                // 由 JavaLauncher.m 读取并设置 AMETHYST_GRAPHICS_API 环境变量，
+-                // PojavLauncher.java 写入 options.txt 的 graphicsApi 字段
+-                NSString *graphicsApi = profile[@"graphicsApi"];
+-                if (graphicsApi.length > 0) {
+-                    setPrefString(@"video.graphics_api", graphicsApi);
+-                }
++                // JavaLauncher resolves renderer and graphics API directly from
++                // the selected profile, with preferences as defaults. Never
++                // persist a profile override into those global defaults here.
+ 
+                 // 应用Java版本设置（兼容旧版直装器写入的 NSDictionary 格式）
+                 id javaVerRaw = profile[@"javaVersion"];
+diff --git a/Natives/ModsManagerViewController.m b/Natives/ModsManagerViewController.m
+index 1879927..b3debca 100644
+--- a/Natives/ModsManagerViewController.m
++++ b/Natives/ModsManagerViewController.m
+@@ -14,6 +14,7 @@
+ #import "installer/modpack/ModrinthAPI.h"
+ #import "AirPackRequirements.h"
+ #import "AirModUpdatePlan.h"
++#import "AirPackProfileIdentity.h"
+ #import "AirModUpdateFiles.h"
+ #import "ModItem.h"
+ #import "ModUpdateService.h"
+@@ -583,8 +584,8 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+     NSDictionary *hit = nil;
+     for (id object in [[ModpackImportService new] getImportedModpacks]) {
+         NSDictionary *pack = airDict(object);
+-        if (![pack[@"gameDirRelative"] isEqual:prof[@"gameDir"]]) continue;
+-        if (![pack[@"profileName"] isEqual:name]) return nil;
++        if (![AirPackOwnedRelativeDirectory(pack) isEqual:prof[@"gameDir"]]) continue;
++        if (![AirUniqueProfileKeyForPack(pack, PLProfiles.current.profiles) isEqual:name]) return nil;
+         if (hit) return nil;
+         hit = pack;
+     }
+@@ -1054,8 +1055,9 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+ /// 4) 可更新 > 0 → 确认弹窗；否则提示"所有 Mod 均为最新版本"
+ - (void)checkForUpdates {
+     if (self.isUpdateBusy) return; // 防重复触发
++    NSDictionary *profile = self.profileName.length ? PLProfiles.current.profiles[self.profileName] : nil;
+     for (NSDictionary *pack in [[ModpackImportService new] getImportedModpacks]) {
+-        if ([airDict(pack)[@"profileName"] isEqual:self.profileName]) {
++        if ([AirPackOwnedRelativeDirectory(pack) isEqual:profile[@"gameDir"]]) {
+             [self showDialogWithTitle:@"Instance mod updates"
+                              message:@"Swipe right on one mod for Update or Undo update. Only a verified file in this pack’s own mods folder can change."];
+             return;
+diff --git a/Natives/ProfileSettingsViewController.m b/Natives/ProfileSettingsViewController.m
+index aeedd57..3efe60e 100644
+--- a/Natives/ProfileSettingsViewController.m
++++ b/Natives/ProfileSettingsViewController.m
+@@ -663,55 +663,23 @@ static NSString * localizeProfileTitle(NSString *title) {
+ 
+ #pragma mark - Save
+ 
+-- (void)saveSettings {
+-    // 仅保存渲染器/Java/内存/服务器等设置项，不处理重命名
+-    // 重命名逻辑在 actionDone 中处理
+-    // 注意：必须使用 originalName 作为 key，且不能把用户正在编辑的 name 写入 PLProfiles
+-    // 否则用户改名后关闭（不点 Done），PLProfiles 中的 profile.name 会变成新名但 key 仍是旧名
+-    NSString *profName = self.originalName ?: self.profile[@"name"];
+-    if (!profName) return;
+-
+-    // 保存用户正在编辑的字段（name 和 lastVersionId 可能在编辑中，尚未确认）
+-    NSString *userInputName = self.profile[@"name"];
+-    NSString *userInputVersion = self.profile[@"lastVersionId"];
+-
+-    NSMutableDictionary *existing = [PLProfiles.current.profiles[profName] mutableCopy];
+-    if (!existing) {
+-        existing = [NSMutableDictionary dictionary];
+-    }
+-    existing[@"renderer"] = self.selectedRenderer;
+-    existing[@"graphicsApi"] = self.selectedGraphicsApi;
+-    existing[@"javaVersion"] = self.selectedJavaVersion;
+-    existing[@"allocatedMemory"] = @(self.allocatedMemory);
+-    existing[@"serverIp"] = self.serverIp ?: @"";
+-    // 参照 main 分支：javaArgs 为空时移除 key，让 profile 回退到全局 java.java_args
+-    if (self.javaArgs.length > 0) {
+-        existing[@"javaArgs"] = self.javaArgs;
+-    } else {
+-        [existing removeObjectForKey:@"javaArgs"];
+-    }
+-    // 保存游戏目录（版本隔离用）：gameDir 为 nil 时默认 "."，与 main 分支行为一致
+-    existing[@"gameDir"] = self.profile[@"gameDir"] ?: @".";
+-    // ★ [VI-SWITCH-UI] 版本隔离显式值（"1"/"0"）：用户在本页切过才写；未切过不落键，
+-    // 让其继续走 utils.m 的自动判定 → 全局默认。
+-    if ([self.profile[@"versionIsolation"] isKindOfClass:[NSString class]]) {
+-        existing[@"versionIsolation"] = self.profile[@"versionIsolation"];
+-    } else {
+-        [existing removeObjectForKey:@"versionIsolation"];
+-    }
+-    // existing 中的 name 和 lastVersionId 字段保持原始值不变
+-    PLProfiles.current.profiles[profName] = existing;
++// Save only the edited value. Loading a form can show fallbacks and suggested
++// values, but accepting another field must not turn them into profile overrides.
++- (void)saveEditedField:(NSString *)field value:(id)value {
++    NSString *name = self.originalName ?: self.profile[@"name"];
++    if (!name.length) return;
++    NSDictionary *saved = PLProfiles.current.profiles[name];
++    if (![saved isKindOfClass:NSDictionary.class]) return;
++
++    NSMutableDictionary *updated = [saved mutableCopy];
++    if (value) updated[field] = value;
++    else [updated removeObjectForKey:field];
++    PLProfiles.current.profiles[name] = updated;
+     [PLProfiles.current save];
+ 
+-    // 同步到 working copy（深拷贝，避免与 PLProfiles 共享对象）
+-    // 恢复用户正在编辑的 name 和 lastVersionId，这样 actionDone 仍能拿到用户改的值
+-    self.profile = [existing mutableCopy];
+-    if (userInputName.length > 0) {
+-        self.profile[@"name"] = userInputName;
+-    }
+-    if (userInputVersion.length > 0) {
+-        self.profile[@"lastVersionId"] = userInputVersion;
+-    }
++    // Keep unsaved name/version input in the editor without overwriting other data.
++    if (value) self.profile[field] = value;
++    else [self.profile removeObjectForKey:field];
+ }
+ 
+ #pragma mark - Table View Data Source
+@@ -1313,7 +1281,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+         self.javaArgs = trimmed;
+         textField.text = trimmed;
+     }
+-    [self saveSettings];
++    [self saveEditedField:@"javaArgs" value:self.javaArgs.length ? self.javaArgs : nil];
+ }
+ 
+ /// 一键清除当前版本已设置的 JVM 启动参数
+@@ -1332,7 +1300,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+     [alert addAction:[UIAlertAction actionWithTitle:localize(@"i18n_str_77", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+         self.javaArgs = @"";
+         self.javaArgsTextField.text = @"";
+-        [self saveSettings];
++        [self saveEditedField:@"javaArgs" value:nil];
+         [self reloadAllTableViews];
+     }]];
+     [alert addAction:[UIAlertAction actionWithTitle:localize(@"resman.common.cancel", nil) style:UIAlertActionStyleCancel handler:nil]];
+@@ -1350,7 +1318,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+ - (void)serverIpTextFieldEditingDidEnd:(UITextField *)textField {
+     self.serverIp = [textField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+     textField.text = self.serverIp;
+-    [self saveSettings];
++    [self saveEditedField:@"serverIp" value:self.serverIp];
+ }
+ 
+ #pragma mark - UITextFieldDelegate
+@@ -1525,11 +1493,10 @@ static NSString * localizeProfileTitle(NSString *title) {
+ 
+ - (void)ameSetExplicitIsolationState:(AmeVIExplicitState)state {
+     // ★ [VI-POLISH] A：只写 profile 的 versionIsolation 一个键（自动 = 移除该键）。
+-    // 写入路径仍是既有 saveSettings（saveSettings 已按「是 NSString 就写、否则移除」处理）；
+-    // 不改任何默认值、不移动任何文件。
++    // Store only the changed isolation flag; do not move files or change other defaults.
+     AmeVIExplicitState prev = ameVIExplicitStateForProfile(self.profile);   // ★ [VI-FLOW] 记录转变前状态
+     ameVISetExplicitStateForProfile(self.profile, state);
+-    [self saveSettings];
++    [self saveEditedField:@"versionIsolation" value:self.profile[@"versionIsolation"]];
+     [self reloadAllTableViews];
+ 
+     // ★ [VI-FLOW]（用户修正 3）：在本实例里【刚打开隔离】后，紧接一个「要不要迁移」询问。
+@@ -1730,7 +1697,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+         } else {
+             self.javaArgs = trimmed;
+         }
+-        [self saveSettings];
++        [self saveEditedField:@"javaArgs" value:self.javaArgs.length ? self.javaArgs : nil];
+         [self reloadAllTableViews];
+     }];
+ }
+@@ -1744,7 +1711,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+                              keyboard:UIKeyboardTypeURL
+                              onCommit:^(NSString *text) {
+         self.serverIp = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+-        [self saveSettings];
++        [self saveEditedField:@"serverIp" value:self.serverIp];
+         [self reloadAllTableViews];
+     }];
+ }
+@@ -1798,7 +1765,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+ 
+     [alert addAction:[UIAlertAction actionWithTitle:localize(@"i18n_str_898", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+         self.profile[@"gameDir"] = @".";
+-        [self saveSettings];
++        [self saveEditedField:@"gameDir" value:@"."];
+         [self reloadAllTableViews];
+         [self updateHeroCard];
+     }]];
+@@ -1812,7 +1779,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+             newGameDir = @".";
+         }
+         self.profile[@"gameDir"] = newGameDir;
+-        [self saveSettings];
++        [self saveEditedField:@"gameDir" value:newGameDir];
+         [self reloadAllTableViews];
+         [self updateHeroCard];
+     }]];
+@@ -2578,7 +2545,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction * _Nonnull action) {
+             self.selectedRenderer = renderer;
+-            [self saveSettings];
++            [self saveEditedField:@"renderer" value:renderer];
+             [self reloadAllTableViews];
+         }]];
+     }
+@@ -2640,7 +2607,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction * _Nonnull action) {
+             self.selectedGraphicsApi = key;
+-            [self saveSettings];
++            [self saveEditedField:@"graphicsApi" value:key];
+             [self reloadAllTableViews];
+         }]];
+     }
+@@ -2679,7 +2646,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction * _Nonnull action) {
+             self.selectedJavaVersion = ver;
+-            [self saveSettings];
++            [self saveEditedField:@"javaVersion" value:ver];
+             [self reloadAllTableViews];
+         }]];
+     }
+@@ -2714,7 +2681,7 @@ static NSString * localizeProfileTitle(NSString *title) {
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction * _Nonnull action) {
+             self.allocatedMemory = mem;
+-            [self saveSettings];
++            [self saveEditedField:@"allocatedMemory" value:@(mem)];
+             [self reloadAllTableViews];
+         }]];
+     }
+diff --git a/Natives/ShaderService.m b/Natives/ShaderService.m
+index 3ce4187..32592c8 100644
+--- a/Natives/ShaderService.m
++++ b/Natives/ShaderService.m
+@@ -134,7 +134,10 @@
+         if ([fm fileExistsAtPath:shadersPath isDirectory:&isDir] && isDir) {
+             return shadersPath;
+         }
++        // A missing isolated folder is empty, not the shared shaderpacks folder.
++        return nil;
+     }
++    if (![profile isEqualToString:@"default"]) return nil;
+ 
+     // 回退到 POJAV_GAME_DIR/shaderpacks
+     const char *gameDirC = getenv("POJAV_GAME_DIR");
+@@ -161,7 +164,7 @@
+         shadersPath = [resolvedGameDir stringByAppendingPathComponent:@"shaderpacks"];
+     }
+ 
+-    if (!shadersPath) {
++    if (!shadersPath && [profile isEqualToString:@"default"]) {
+         const char *gameDirC = getenv("POJAV_GAME_DIR");
+         if (gameDirC) {
+             NSString *gameDir = [NSString stringWithUTF8String:gameDirC];
+diff --git a/Natives/ShadersManagerViewController.m b/Natives/ShadersManagerViewController.m
+index 886d1fc..4281be1 100644
+--- a/Natives/ShadersManagerViewController.m
++++ b/Natives/ShadersManagerViewController.m
+@@ -281,7 +281,7 @@ static NSString * const kShaderCardCellIdentifier = @"ShaderCardCell";
+ 
+ - (void)importShaderTapped {
+     NSError *dirError = nil;
+-    NSString *shadersDir = [[ShaderService sharedService] ensureShadersFolderForProfile:nil error:&dirError];
++    NSString *shadersDir = [[ShaderService sharedService] ensureShadersFolderForProfile:self.profileName ?: @"default" error:&dirError];
+     if (!shadersDir) {
+         [self showSimpleAlertWithTitle:localize(@"resman.common.cannot_import", nil) message:dirError.localizedDescription ?: localize(@"resman.shaders.dir_not_found", nil)];
+         return;
+@@ -299,7 +299,7 @@ static NSString * const kShaderCardCellIdentifier = @"ShaderCardCell";
+     if (urls.count == 0) return;
+ 
+     NSError *dirError = nil;
+-    NSString *shadersDir = [[ShaderService sharedService] ensureShadersFolderForProfile:nil error:&dirError];
++    NSString *shadersDir = [[ShaderService sharedService] ensureShadersFolderForProfile:self.profileName ?: @"default" error:&dirError];
+     if (!shadersDir) {
+         [self showSimpleAlertWithTitle:localize(@"resman.common.import_failed", nil) message:dirError.localizedDescription ?: localize(@"resman.shaders.dir_not_found", nil)];
+         return;
+diff --git a/Natives/VersionManagerViewController.m b/Natives/VersionManagerViewController.m
+index 6e5f130..8e9eb79 100644
+--- a/Natives/VersionManagerViewController.m
++++ b/Natives/VersionManagerViewController.m
+@@ -1676,86 +1676,30 @@ static NSInteger const kSectionVersions    = 1;
+ 
+ #pragma mark - Renderer Selection (启动器 native 库选择)
+ 
+-/// 选择渲染器并保存到当前 profile
+-- (void)selectRendererAtIndex:(NSInteger)index {
+-    if (!self.selectedProfile) {
++// A setting changed in an instance menu belongs only to that instance.
++- (void)saveScopedGraphicsChoice:(NSString *)field index:(NSInteger)index keys:(NSArray<NSString *> *)keys {
++    NSString *name = [self.selectedProfile copy];
++    NSMutableDictionary *profiles = PLProfiles.current.profiles;
++    NSDictionary *prior = name.length ? profiles[name] : nil;
++    if (![prior isKindOfClass:NSDictionary.class]) {
+         [self showAlert:localize(@"i18n_str_431", nil)];
+         return;
+     }
+-    if (index >= (NSInteger)self.rendererKeys.count) return;
+-
+-    NSString *key = self.rendererKeys[index];
+-    NSString *displayName = index < (NSInteger)self.rendererNames.count ? self.rendererNames[index] : key;
+-
+-    // 写入当前 profile 的 renderer 字段
+-    NSMutableDictionary *profiles = PLProfiles.current.profiles;
+-    NSMutableDictionary *profile = [profiles[self.selectedProfile] mutableCopy];
+-    if (!profile) {
+-        profile = [NSMutableDictionary dictionary];
+-    }
+-    profile[@"renderer"] = key;
+-    profiles[self.selectedProfile] = profile;
++    if (index < 0 || (NSUInteger)index >= keys.count) return;
++    NSMutableDictionary *profile = [prior mutableCopy];
++    profile[field] = keys[(NSUInteger)index];
++    profiles[name] = profile;
+     [PLProfiles.current save];
+-
+-    // 同步到全局偏好（保证启动游戏时 LauncherRightPanelViewController 能读到）
+-    setPrefString(@"video.renderer", key);
+-
+     [self.collectionView reloadData];
+-
+-    NSLog(@"[VersionMgr] Renderer for profile '%@' set to '%@' (%@)", self.selectedProfile, key, displayName);
+ }
+ 
+-#pragma mark - Graphics API Selection (MC 26.2+ 游戏内 OpenGL/Vulkan)
++- (void)selectRendererAtIndex:(NSInteger)index {
++    [self saveScopedGraphicsChoice:@"renderer" index:index keys:self.rendererKeys];
++}
+ 
+-/// 选择图形 API 并保存到当前 profile
+-/// 注意：graphicsApi 与 renderer 是两个不同维度：
+-///   - renderer：LWJGL 加载哪个 native 库（libgl4es/libMoltenVK 等）
+-///   - graphicsApi：MC 26.2+ 内部走 OpenGL 路径还是 Vulkan 路径
+-/// 当用户选择 prefer_vulkan 时建议同步将 renderer 设为 libMoltenVK.dylib，
+-/// 但此处不强制联动，允许高级用户分开配置。
++// The native library and the game's OpenGL/Vulkan preference are independent.
+ - (void)selectGraphicsApiAtIndex:(NSInteger)index {
+-    if (!self.selectedProfile) {
+-        [self showAlert:localize(@"i18n_str_431", nil)];
+-        return;
+-    }
+-    if (index >= (NSInteger)self.graphicsApiKeys.count) return;
+-
+-    NSString *key = self.graphicsApiKeys[index];
+-    NSString *displayName = index < (NSInteger)self.graphicsApiNames.count ? self.graphicsApiNames[index] : key;
+-
+-    // 写入当前 profile 的 graphicsApi 字段
+-    NSMutableDictionary *profiles = PLProfiles.current.profiles;
+-    NSMutableDictionary *profile = [profiles[self.selectedProfile] mutableCopy];
+-    if (!profile) {
+-        profile = [NSMutableDictionary dictionary];
+-    }
+-    profile[@"graphicsApi"] = key;
+-    profiles[self.selectedProfile] = profile;
+-
+-    // 同时写入 PLProfiles 当前选中的 profile。
+-    // JavaLauncher 启动时读的是 PLProfiles.current.selectedProfile，而本界面允许
+-    // 浏览并修改非当前选中的 profile。两者不一致时（用户在此切换了 profile 但未
+-    // 将其设为当前），只写 self.selectedProfile 会让启动侧读不到，表现为
+-    // 「更改渲染 API 无效」。这里补写一份，消除该不一致。
+-    NSString *curName = PLProfiles.current.selectedProfileName;
+-    if (curName.length > 0 && ![curName isEqualToString:self.selectedProfile]) {
+-        NSMutableDictionary *curProfile = [profiles[curName] mutableCopy];
+-        if (!curProfile) {
+-            curProfile = [NSMutableDictionary dictionary];
+-        }
+-        curProfile[@"graphicsApi"] = key;
+-        profiles[curName] = curProfile;
+-        NSLog(@"[VersionMgr] Graphics API mirrored to current profile '%@'", curName);
+-    }
+-
+-    [PLProfiles.current save];
+-
+-    // 同步到全局偏好
+-    setPrefString(@"video.graphics_api", key);
+-
+-    [self.collectionView reloadData];
+-
+-    NSLog(@"[VersionMgr] Graphics API for profile '%@' set to '%@' (%@)", self.selectedProfile, key, displayName);
++    [self saveScopedGraphicsChoice:@"graphicsApi" index:index keys:self.graphicsApiKeys];
+ }
+ 
+ #pragma mark - Quick Actions
+diff --git a/tests/air_pack_profile_identity.m b/tests/air_pack_profile_identity.m
+new file mode 100644
+index 0000000..46f0468
+--- /dev/null
++++ b/tests/air_pack_profile_identity.m
+@@ -0,0 +1,21 @@
++#import "AirPackProfileIdentity.h"
++#include <assert.h>
++
++int main(void) {
++    @autoreleasepool {
++        NSString *dir = @"./custom_gamedir/modrinth_abc";
++        NSDictionary *pack = @{@"id":@"modrinth_abc", @"gameDirRelative":dir, @"profileName":@"Old Name"};
++        NSDictionary *profile = @{@"gameDir":dir, @"type":@"modpack"};
++        NSDictionary *unrelated = @{@"gameDir":@"./custom_gamedir/modrinth_other", @"type":@"modpack"};
++        assert([AirUniqueProfileKeyForPack(pack, @{@"Old Name":profile}) isEqual:@"Old Name"]);
++        assert([AirUniqueProfileKeyForPack(pack, @{@"Renamed":profile, @"Old Name":unrelated}) isEqual:@"Renamed"]);
++        assert(!AirUniqueProfileKeyForPack(pack, @{@"Old Name":unrelated}));
++        assert(!AirUniqueProfileKeyForPack(pack, @{@"Renamed":profile, @"Aliased":profile}));
++        assert(!AirUniqueProfileKeyForPack(pack, @{@"Renamed":profile, @"Aliased":@{@"gameDir":dir}}));
++        assert(!AirUniqueProfileKeyForPack(pack, @{@"Renamed":@{@"gameDir":dir}}));
++        assert(!AirPackOwnedRelativeDirectory(@{@"id":@"../modrinth_abc", @"gameDirRelative":dir}));
++        assert(!AirPackOwnedRelativeDirectory(@{@"id":@"modrinth_abc", @"gameDirRelative":@"/shared/mods"}));
++        assert(!AirPackOwnedRelativeDirectory(@{@"id":NSNull.null, @"gameDirRelative":dir}));
++    }
++    return 0;
++}
+diff --git a/tests/test_air_profile_graphics.py b/tests/test_air_profile_graphics.py
+new file mode 100644
+index 0000000..9d77121
+--- /dev/null
++++ b/tests/test_air_profile_graphics.py
+@@ -0,0 +1,37 @@
++"""Source integration contract; not a UIKit or renderer runtime test."""
++from pathlib import Path
++import sys
++
++n = Path(sys.argv[1] if len(sys.argv) > 1 else ".") / "Natives"
++read = lambda name: (n / (name + ".m")).read_text()
++m = read("VersionManagerViewController")
++scope = m.split("- (void)saveScopedGraphicsChoice:", 1)[1].split("#pragma mark - Quick Actions", 1)[0]
++assert 'NSDictionary *prior = name.length ? profiles[name] : nil;' in scope
++assert 'index < 0 || (NSUInteger)index >= keys.count' in scope
++assert scope.count('profiles[name] = profile;') == 1
++assert 'selectedProfileName' not in scope and 'setPref' not in scope
++for key in ('renderer', 'graphicsApi'):
++    assert f'saveScopedGraphicsChoice:@"{key}"' in scope
++    assert f'resolveKeyForCurrentProfile:@"{key}"' in read("JavaLauncher")
++panel = read("LauncherRightPanelViewController")
++for key in ('video.renderer', 'video.graphics_api'):
++    assert f'setPrefString(@"{key}"' not in panel
++card = read("LauncherCardLayoutViewController")
++assert 'E1CurrentRendererName(profile)' in card and 'profile[@"renderer"]' in card
++mods = read("ModsManagerViewController")
++view = read("ModpackImportViewController")
++assert 'AirUniqueProfileKeyForPack(pack, PLProfiles.current.profiles)' in mods
++assert 'AirUniqueProfileKeyForPack(record, profiles)' in view
++editor = read("ProfileSettingsViewController")
++persist = editor.split("- (void)saveEditedField:", 1)[1].split("#pragma mark", 1)[0]
++assert 'NSDictionary *saved = PLProfiles.current.profiles[name];' in persist
++assert 'updated[field] = value' in persist and '[updated removeObjectForKey:field]' in persist
++assert '[self saveSettings]' not in editor
++assert 'saveEditedField:@"javaArgs" value:self.javaArgs.length ? self.javaArgs : nil' in editor
++assert 'saveEditedField:@"allocatedMemory" value:@(mem)' in editor
++shaders = read("ShaderService")
++existing = shaders.split("- (nullable NSString *)existingShadersFolderForProfile:", 1)[1].split("- (nullable NSString *)ensureShadersFolderForProfile:", 1)[0]
++assert existing.index('return nil;') < existing.index('getenv("POJAV_GAME_DIR")')
++assert 'if (!shadersPath && [profile isEqualToString:@"default"])' in shaders
++assert read("ShadersManagerViewController").count('ensureShadersFolderForProfile:self.profileName') == 2
++print("PASS: named-profile graphics writes, launch fallback, profile cards and stable pack lookup")

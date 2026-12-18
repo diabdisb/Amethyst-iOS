@@ -1,0 +1,612 @@
+diff --git a/Natives/DownloadHistoryStore.m b/Natives/DownloadHistoryStore.m
+index b5584f91..0865a0d7 100644
+--- a/Natives/DownloadHistoryStore.m
++++ b/Natives/DownloadHistoryStore.m
+@@ -42,52 +42,37 @@ static const NSUInteger kDownloadHistoryMaxEntries = 200;
+ 
+ #pragma mark - 懒加载
+ 
+-- (void)ensureLoaded {
+-    [self.lock lock];
+-    BOOL needLoad = !self.loaded;
+-    self.loaded = YES;
+-    [self.lock unlock];
+-    if (!needLoad) return;
+-
+-    // 首次访问：在串行队列上同步读取（读取完成后队列继续处理后续写入，保证顺序一致）
++// Caller holds self.lock. Disk writes/removals already in ioQueue never take
++// that lock. Hold it across the initial read so no reader or writer sees
++// "loaded" before disk state has been merged.
++- (void)ensureLoadedLocked {
++    if (self.loaded) return;
+     dispatch_sync(self.ioQueue, ^{
+-        NSString *path = [self historyFilePath];
+-        NSData *data = [NSData dataWithContentsOfFile:path];
++        NSData *data = [NSData dataWithContentsOfFile:[self historyFilePath]];
+         if (data.length == 0) return;
+-
+         id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+-        if (![object isKindOfClass:[NSArray class]]) {
+-            // 文件损坏：删除重建
+-            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+-            return;
+-        }
+-
+-        NSMutableArray<NSDictionary *> *valid = [NSMutableArray array];
++        if (![object isKindOfClass:NSArray.class]) return;
+         for (id entry in (NSArray *)object) {
+-            if ([entry isKindOfClass:[NSDictionary class]]) {
+-                [valid addObject:entry];
+-            }
++            if ([entry isKindOfClass:NSDictionary.class]) [self.entries addObject:entry];
++            if (self.entries.count >= kDownloadHistoryMaxEntries) break;
+         }
+-        [self.lock lock];
+-        [self.entries removeAllObjects];
+-        [self.entries addObjectsFromArray:valid];
+-        [self.lock unlock];
+     });
++    self.loaded = YES;
+ }
+ 
+ #pragma mark - 公开接口
+ 
+ - (void)recordEntryWithDictionary:(NSDictionary *)entry {
+-    if (!entry || entry.count == 0 || ![entry isKindOfClass:[NSDictionary class]]) return;
++    if (![entry isKindOfClass:NSDictionary.class] || entry.count == 0 ||
++        ![NSJSONSerialization isValidJSONObject:entry]) return;
+ 
+     NSMutableDictionary *mutableEntry = [entry mutableCopy];
+     if (!mutableEntry[@"time"]) {
+         mutableEntry[@"time"] = @([[NSDate date] timeIntervalSince1970]);
+     }
+ 
+-    [self ensureLoaded];
+-
+     [self.lock lock];
++    [self ensureLoadedLocked];
+     // 新条目插头部，超出上限裁尾（LRU）
+     [self.entries insertObject:[mutableEntry copy] atIndex:0];
+     if (self.entries.count > kDownloadHistoryMaxEntries) {
+@@ -95,16 +80,16 @@ static const NSUInteger kDownloadHistoryMaxEntries = 200;
+                                                         self.entries.count - kDownloadHistoryMaxEntries)];
+     }
+     NSArray *snapshot = [self.entries copy];
+-    [self.lock unlock];
+-
++    // Order file operations in the same order as in-memory mutations.
+     dispatch_async(self.ioQueue, ^{
+         [self writeEntriesToDisk:snapshot];
+     });
++    [self.lock unlock];
+ }
+ 
+ - (NSArray<NSDictionary *> *)allEntries {
+-    [self ensureLoaded];
+     [self.lock lock];
++    [self ensureLoadedLocked];
+     NSArray<NSDictionary *> *copy = [self.entries copy];
+     [self.lock unlock];
+     return copy;
+@@ -114,11 +99,10 @@ static const NSUInteger kDownloadHistoryMaxEntries = 200;
+     [self.lock lock];
+     self.loaded = YES;
+     [self.entries removeAllObjects];
+-    [self.lock unlock];
+-
+     dispatch_async(self.ioQueue, ^{
+         [[NSFileManager defaultManager] removeItemAtPath:[self historyFilePath] error:nil];
+     });
++    [self.lock unlock];
+ }
+ 
+ #pragma mark - 写盘
+diff --git a/Natives/LauncherPrefGameDirViewController.m b/Natives/LauncherPrefGameDirViewController.m
+index e754afa7..5985427a 100644
+--- a/Natives/LauncherPrefGameDirViewController.m
++++ b/Natives/LauncherPrefGameDirViewController.m
+@@ -1,3 +1,4 @@
++#include "AirGameDirLink.h"
+ #import "LauncherNavigationController.h"
+ #import "LauncherPreferences.h"
+ #import "LauncherPrefGameDirViewController.h"
+@@ -29,9 +30,9 @@
+ 
+     NSFileManager *fm = NSFileManager.defaultManager;
+     NSArray *files = [fm contentsOfDirectoryAtPath:path error:nil];
+-    BOOL isDir;
+     for (NSString *file in files) {
+-        [fm fileExistsAtPath:path isDirectory:(&isDir)];
++        BOOL isDir = NO;
++        [fm fileExistsAtPath:[path stringByAppendingPathComponent:file] isDirectory:&isDir];
+         if (isDir && ![file isEqualToString:@"default"]) {
+             [self.array addObject:file];
+         }
+@@ -52,25 +53,20 @@
+ - (void)changeSelectionTo:(NSString *)name {
+     if (getenv("DEMO_LOCK")) return;
+ 
+-    setPrefObject(@"general.game_directory", name);
+     NSString *multidirPath = [NSString stringWithFormat:@"%s/instances/%@", getenv("POJAV_HOME"), name];
+-    NSString *lasmPath = @(getenv("POJAV_GAME_DIR"));
+-    NSError *removeError = nil;
+-    [NSFileManager.defaultManager removeItemAtPath:lasmPath error:&removeError];
+-    // removeItem 失败不一定是致命的（首次切换时 lasmPath 可能不存在），忽略并继续
+-
+-    NSError *linkError = nil;
+-    BOOL linkOK = [NSFileManager.defaultManager createSymbolicLinkAtPath:lasmPath
+-                                                       withDestinationPath:multidirPath
+-                                                                     error:&linkError];
+-    if (!linkOK) {
+-        // 符号链接创建失败：POJAV_GAME_DIR 仍是断链，后续所有路径都会失败。
+-        // 提示用户并尽早返回，避免把状态搞得更乱。
+-        NSLog(@"[GameDir] createSymbolicLink failed: %@", linkError.localizedDescription);
++    NSString *lasmPath = [NSString stringWithFormat:@"%s/Library/Application Support/minecraft", getenv("POJAV_HOME")];
++    int failure = (!name.length || ![name isEqualToString:name.lastPathComponent] ||
++                   [name isEqualToString:@"."] || [name isEqualToString:@".."]) ? EINVAL :
++        AirSetGameDirLink(lasmPath.fileSystemRepresentation, multidirPath.fileSystemRepresentation);
++    if (failure != 0) {
++        NSError *linkError = [NSError errorWithDomain:NSPOSIXErrorDomain code:failure userInfo:nil];
++        NSLog(@"[GameDir] Preserved existing game directory: %@", linkError.localizedDescription);
+         showDialog(localize(@"Error", nil),
+                    [NSString stringWithFormat:localize(@"i18n_str_363", nil), linkError.localizedDescription]);
+         return;
+     }
++    setenv("POJAV_GAME_DIR", lasmPath.fileSystemRepresentation, 1);
++    setPrefObject(@"general.game_directory", name);
+     [NSFileManager.defaultManager changeCurrentDirectoryPath:lasmPath];
+     // 切换 pref.instancePath 到新目录的 launcher_preferences.plist
+     // （内部会基于 POJAV_GAME_DIR 重新计算，已修复之前需重启启动器的 bug）
+diff --git a/Natives/PLDownloadClient.m b/Natives/PLDownloadClient.m
+index 7ee484fc..0e92768d 100644
+--- a/Natives/PLDownloadClient.m
++++ b/Natives/PLDownloadClient.m
+@@ -122,6 +122,11 @@ static BOOL PLDownloadZipHasEOCDAtPath(NSString *path) {
+ 
+ /// 完整性校验：SHA1 优先，其次 zip EOCD 兜底；返回 nil 表示通过
+ static NSError *_Nullable PLDownloadValidateFile(NSString *path, PLDownloadRequest *request) {
++    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
++    if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
++        return PLDownloadErrorMake(PLDownloadClientErrorCodeFileWriteFailure,
++            @"The download path is not a regular file.", nil);
++    }
+     if (request.expectedSHA1.length > 0) {
+         NSString *actual = PLDownloadSHA1HexForFile(path);
+         if (!actual || ![actual.lowercaseString isEqualToString:request.expectedSHA1.lowercaseString]) {
+@@ -191,6 +196,7 @@ static NSError *_Nullable PLDownloadValidateFile(NSString *path, PLDownloadReque
+ 
+ // ---- delegate 队列 → stateQueue 传递（didFinishDownloadingToURL 同步阶段写入）----
+ /// didFinishDownloadingToURL 已移动就绪的半成品文件路径（.part）
++@property (nonatomic, copy) NSString *partIdentifier;
+ @property (nonatomic, copy, nullable) NSString *pendingPartPath;
+ /// didFinishDownloadingToURL 阶段记录的错误（HTTP 非 2xx / 移动失败）
+ @property (nonatomic, copy, nullable) NSError *pendingDownloadError;
+@@ -419,6 +425,7 @@ expectedTotalBytes:(int64_t)expectedTotalBytes {
+                                                                           progress:progress
+                                                                              speed:speed
+                                                                         completion:completion];
++    operation.partIdentifier = NSUUID.UUID.UUIDString;
+     [self resolveTaskIdentifierForOperation:operation];
+ 
+     dispatch_async(self.stateQueue, ^{
+@@ -545,6 +552,11 @@ expectedTotalBytes:(int64_t)expectedTotalBytes {
+     if (op.state != PLDownloadOperationStateRunning) {
+         return;
+     }
++    if (op.pendingPartPath) {
++        [NSFileManager.defaultManager removeItemAtPath:op.pendingPartPath error:nil];
++        op.pendingPartPath = nil;
++    }
++    op.pendingDownloadError = nil;
+     NSURL *url = op.request.candidateURLs[op.urlIndex];
+ 
+     NSURLSessionDownloadTask *task = nil;
+@@ -579,36 +591,28 @@ expectedTotalBytes:(int64_t)expectedTotalBytes {
+ /// 任务结束（didCompleteWithError 派发而来）后的统一处理
+ - (void)handleTaskCompletion:(NSURLSessionTask *)task error:(nullable NSError *)error {
+     PLDownloadOperation *op = [self takeOperationForTask:task];
+-    if (!op) {
+-        return;
+-    }
++    if (!op || op.currentTask != task) return;
++    op.currentTask = nil;
+     NSString *partPath = [self partPathForOperation:op];
+ 
+-    BOOL isCancelledError = [error.domain isEqualToString:NSURLErrorDomain] &&
+-                            error.code == NSURLErrorCancelled;
+-    if (error && isCancelledError) {
+-        // 取消类错误：可能是 pause / cancel / 已被新尝试取代的旧任务。
+-        // 仅当仍是当前活动任务且处于 Paused 时提取 resumeData 落盘，其余静默丢弃
+-        if (op.currentTask == task && op.state == PLDownloadOperationStatePaused) {
+-            NSData *resumeData = error.userInfo[NSURLSessionDownloadTaskResumeData];
+-            if (resumeData.length > 0) {
+-                op.resumeData = resumeData;
+-                op.pendingResumeData = resumeData;
+-                [self persistResumeData:resumeData forOperation:op];
+-            } else {
+-                op.pendingResumeData = nil;
+-                [self removeResumeDataForOperation:op];
+-            }
++    // A user pause may complete after a new attempt starts. The task-identity
++    // guard above prevents that old callback changing the new attempt.
++    if (error && op.state == PLDownloadOperationStatePaused) {
++        NSData *resumeData = error.userInfo[NSURLSessionDownloadTaskResumeData];
++        if (resumeData.length > 0) {
++            op.resumeData = resumeData;
++            op.pendingResumeData = resumeData;
++            [self persistResumeData:resumeData forOperation:op];
++        } else {
++            op.pendingResumeData = nil;
++            [self removeResumeDataForOperation:op];
+         }
+-        // 竞态兜底：didFinish 与 cancelled 交叠时可能残留 .part，幂等清理
+         op.pendingPartPath = nil;
+         op.pendingDownloadError = nil;
+-        [[NSFileManager defaultManager] removeItemAtPath:partPath error:nil];
++        [NSFileManager.defaultManager removeItemAtPath:partPath error:nil];
+         return;
+     }
+ 
+-    op.currentTask = nil;
+-
+     if (!error) {
+         if (op.pendingDownloadError) {
+             NSError *downloadError = op.pendingDownloadError;
+@@ -756,44 +760,44 @@ expectedTotalBytes:(int64_t)expectedTotalBytes {
+ - (void)URLSession:(NSURLSession *)session
+        downloadTask:(NSURLSessionDownloadTask *)downloadTask
+ didFinishDownloadingToURL:(NSURL *)location {
+-    // 必须同步处理：本方法返回后系统会删除 location 临时文件。
+-    // 此处仅做 HTTP 状态检查 + 移动到 .part（同卷 rename，耗时可控）；
+-    // 校验与状态推进派发到 stateQueue。
+-    PLDownloadOperation *op = [self operationForTask:downloadTask];
+-    if (!op) {
+-        return;
+-    }
++    // NSURLSession removes location as soon as the delegate returns. Stage
++    // synchronously on the queue which owns attempt state: a late delegate
++    // callback for a replaced task must not touch the new attempt's file.
++    dispatch_sync(self.stateQueue, ^{
++        PLDownloadOperation *op = [self operationForTask:downloadTask];
++        if (!op || op.currentTask != downloadTask) return;
+ 
+-    // download task 对非 2xx 也会正常结束（body 为错误页），必须显式拦截
+-    NSInteger statusCode = 0;
+-    if ([downloadTask.response isKindOfClass:[NSHTTPURLResponse class]]) {
+-        statusCode = ((NSHTTPURLResponse *)downloadTask.response).statusCode;
+-    }
+-    if (statusCode > 0 && (statusCode < 200 || statusCode >= 300)) {
+-        op.pendingDownloadError = PLDownloadErrorMake(PLDownloadClientErrorCodeNetworkFailure,
+-            [NSString stringWithFormat:@"HTTP %ld（%@）", (long)statusCode,
+-                op.request.candidateURLs[op.urlIndex].absoluteString],
+-            nil);
+-        op.pendingPartPath = nil;
+-        return; // 不移动文件，让系统清理 location
+-    }
++        // download task 对非 2xx 也会正常结束（body 为错误页），必须显式拦截
++        NSInteger statusCode = 0;
++        if ([downloadTask.response isKindOfClass:[NSHTTPURLResponse class]]) {
++            statusCode = ((NSHTTPURLResponse *)downloadTask.response).statusCode;
++        }
++        if (statusCode > 0 && (statusCode < 200 || statusCode >= 300)) {
++            op.pendingDownloadError = PLDownloadErrorMake(PLDownloadClientErrorCodeNetworkFailure,
++                [NSString stringWithFormat:@"HTTP %ld（%@）", (long)statusCode,
++                    downloadTask.originalRequest.URL.absoluteString ?: @"?"],
++                nil);
++            op.pendingPartPath = nil;
++            return; // 不移动文件，让系统清理 location
++        }
+ 
+-    NSString *partPath = [self partPathForOperation:op];
+-    NSFileManager *fileManager = [NSFileManager defaultManager];
+-    NSError *moveError = nil;
+-    NSString *parentDirectory = [partPath stringByDeletingLastPathComponent];
+-    if (parentDirectory.length > 0) {
+-        [fileManager createDirectoryAtPath:parentDirectory
+-               withIntermediateDirectories:YES attributes:nil error:nil];
+-    }
+-    [fileManager removeItemAtPath:partPath error:nil];
+-    if (![fileManager moveItemAtURL:location toURL:[NSURL fileURLWithPath:partPath] error:&moveError]) {
+-        op.pendingDownloadError = PLDownloadErrorMake(PLDownloadClientErrorCodeFileWriteFailure,
+-            [NSString stringWithFormat:localize(@"i18n_str_841", nil), moveError.localizedDescription], moveError);
+-        op.pendingPartPath = nil;
+-        return;
+-    }
+-    op.pendingPartPath = partPath;
++        NSString *partPath = [self partPathForOperation:op];
++        NSFileManager *fileManager = [NSFileManager defaultManager];
++        NSError *moveError = nil;
++        NSString *parentDirectory = [partPath stringByDeletingLastPathComponent];
++        if (parentDirectory.length > 0) {
++            [fileManager createDirectoryAtPath:parentDirectory
++                   withIntermediateDirectories:YES attributes:nil error:nil];
++        }
++        [fileManager removeItemAtPath:partPath error:nil];
++        if (![fileManager moveItemAtURL:location toURL:[NSURL fileURLWithPath:partPath] error:&moveError]) {
++            op.pendingDownloadError = PLDownloadErrorMake(PLDownloadClientErrorCodeFileWriteFailure,
++                [NSString stringWithFormat:localize(@"i18n_str_841", nil), moveError.localizedDescription], moveError);
++            op.pendingPartPath = nil;
++            return;
++        }
++        op.pendingPartPath = partPath;
++    });
+ }
+ 
+ - (void)URLSession:(NSURLSession *)session
+@@ -910,7 +914,7 @@ didCompleteWithError:(nullable NSError *)error {
+ 
+ /// 半成品路径（下载中先落 .part，校验通过后原子替换到目标路径）
+ - (NSString *)partPathForOperation:(PLDownloadOperation *)op {
+-    return [op.request.destinationPath stringByAppendingString:@".part"];
++    return [op.request.destinationPath stringByAppendingFormat:@".%@.part", op.partIdentifier];
+ }
+ 
+ /// 校验通过后安装文件：目标已存在则原子替换（replaceItemAtURL），否则直接移动
+diff --git a/Natives/TerracottaBridge.m b/Natives/TerracottaBridge.m
+index 4ba35d49..031e9105 100644
+--- a/Natives/TerracottaBridge.m
++++ b/Natives/TerracottaBridge.m
+@@ -1,6 +1,7 @@
+ #import "utils.h"
+ #import "TerracottaBridge.h"
+ #import "terracotta.h"
++#import <errno.h>
+ #import <fcntl.h>
+ #import <unistd.h>
+ 
+@@ -41,9 +42,9 @@ static void terracottaCallWithOptionalCString(NSString *s, void (^body)(const ch
+     }
+     int fd = -1;
+     if (loggingPath != nil) {
+-        /* C 标准八进制：O_WRONLY=01, O_CREAT=0100, O_TRUNC=01000, O_APPEND=02000, mode=0644
+-         * 注意：不能用 C++14 的 0o 前缀（C 语言不支持，AppleClang 会报 invalid suffix） */
+-        fd = open([loggingPath UTF8String], 02000 | 0100 | 01000, 0644);
++        // Use the target SDK's named flags, not another OS's numeric values.
++        fd = open([loggingPath fileSystemRepresentation], O_WRONLY | O_CREAT | O_APPEND, 0600);
++        if (fd < 0) NSLog(@"[TerracottaBridge] Cannot open Terracotta log (errno=%d)", errno);
+     }
+     @try {
+         return terracotta_ios_start([workingDirectory UTF8String], fd) == 0 ? YES : NO;
+diff --git a/Natives/VersionDataMigration.m b/Natives/VersionDataMigration.m
+index d5f1f32a..02f183f1 100644
+--- a/Natives/VersionDataMigration.m
++++ b/Natives/VersionDataMigration.m
+@@ -3,7 +3,6 @@
+ 
+ #import "VersionDataMigration.h"
+ #include <unistd.h>     // getpid
+-#include <math.h>       // fabs
+ 
+ NSInteger const ameVDMConflictSkip = 0;
+ NSInteger const ameVDMConflictRename = 1;
+@@ -50,19 +49,55 @@ static void ameVDMEnumerate(NSString *path,
+     }
+ }
+ 
+-/// 源文件 / 目标文件是否"内容一致"。判据：类型相同且（目录或）大小 + mtime 相同。
+-/// 复制时我们显式保留源 mtime（见 ameVDMApplyMtimes），故该判据对"本引擎拷贝过的
+-/// 文件"是精确的 ⇒ 重跑判定稳定（幂等）。这是 rsync 默认的 size+mtime 启发式；
+-/// 极少数「同名同大小同 mtime 但内容不同」的场景会被视为已迁移而跳过（保守不覆盖）。
++// Size and mtime are useful fast checks but cannot establish content identity.
+ static BOOL ameVDMSameContent(NSString *a, NSString *b) {
+     NSDictionary *fa = ameVDMAttrs(a), *fb = ameVDMAttrs(b);
+-    if (!fa || !fb) return NO;
+-    if (![fa[NSFileType] isEqualToString:fb[NSFileType]]) return NO;
+-    if ([fa[NSFileType] isEqualToString:NSFileTypeDirectory]) return YES;
+-    if ([fa[NSFileSize] unsignedLongLongValue] != [fb[NSFileSize] unsignedLongLongValue]) return NO;
+-    NSDate *ma = fa[NSFileModificationDate], *mb = fb[NSFileModificationDate];
+-    if (ma && mb && fabs([ma timeIntervalSinceDate:mb]) > 1.0) return NO;
+-    return YES;
++    if (![fa[NSFileType] isEqualToString:NSFileTypeRegular] ||
++        ![fb[NSFileType] isEqualToString:NSFileTypeRegular] ||
++        ![fa[NSFileSize] isEqual:fb[NSFileSize]]) return NO;
++    return [NSFileManager.defaultManager contentsEqualAtPath:a andPath:b];
++}
++
++static BOOL ameVDMPathUnder(NSString *parent, NSString *child) {
++    return [child isEqualToString:parent] ||
++           [child hasPrefix:[parent hasSuffix:@"/"] ? parent : [parent stringByAppendingString:@"/"]];
++}
++
++static BOOL ameVDMSafeItemPaths(NSString *src, NSString *dst) {
++    NSString *a = src.stringByResolvingSymlinksInPath.stringByStandardizingPath;
++    NSString *b = dst.stringByResolvingSymlinksInPath.stringByStandardizingPath;
++    return a.length && b.length && !ameVDMPathUnder(a,b) && !ameVDMPathUnder(b,a);
++}
++
++// Re-enumerate the source for destructive cleanup, including hidden files.
++// Missing items, scan errors, symlinks, special files and changed bytes all
++// preserve the source. Compare directory structure as well as file contents.
++static BOOL ameVDMVerifiedSource(NSString *src, NSString *dst, BOOL sourceDir) {
++    NSFileManager *fm = NSFileManager.defaultManager;
++    if (!ameVDMSafeItemPaths(src,dst)) return NO;
++    if (!sourceDir) return ameVDMSameContent(src,dst);
++    if (![ameVDMAttrs(src)[NSFileType] isEqualToString:NSFileTypeDirectory] ||
++        ![ameVDMAttrs(dst)[NSFileType] isEqualToString:NSFileTypeDirectory]) return NO;
++    NSURL *base = [NSURL fileURLWithPath:src isDirectory:YES];
++    __block BOOL readable = YES;
++    NSDirectoryEnumerator<NSURL *> *scan = [fm enumeratorAtURL:base
++        includingPropertiesForKeys:nil options:0 errorHandler:^BOOL(NSURL *url, NSError *error) {
++            readable = NO;
++            return NO;
++        }];
++    if (!scan) return NO;
++    for (NSURL *entry in scan) {
++        NSString *prefix = [base.path stringByAppendingString:@"/"];
++        NSString *path = entry.path;
++        if (![path hasPrefix:prefix]) return NO;
++        NSString *relative = [path substringFromIndex:prefix.length];
++        NSString *target = [dst stringByAppendingPathComponent:relative];
++        if (ameVDMIsHiddenRel(relative)) return NO; // deliberately not in the visible migration plan
++        if ([ameVDMAttrs(path)[NSFileType] isEqualToString:NSFileTypeDirectory]) {
++            if (![ameVDMAttrs(target)[NSFileType] isEqualToString:NSFileTypeDirectory]) return NO;
++        } else if (!ameVDMSameContent(path,target)) return NO;
++    }
++    return readable;
+ }
+ 
+ /// 把 stage 树里每个文件（含文件项本身）的 mtime 对齐到源，保证后续一致判定稳定。
+@@ -190,6 +225,12 @@ NSDictionary *ameVDMExecuteItem(NSString *srcRoot, NSString *dstRoot,
+         @"bytes": @0, @"removed": @NO, @"errors": errors,
+     } mutableCopy];
+ 
++    if (!ameVDMSafeItemPaths(src,dst)) {
++        rep[@"status"] = @"error";
++        [errors addObject:@"Source and destination overlap; no files were changed."];
++        return rep;
++    }
++
+     BOOL srcIsDir = NO;
+     if (![fm fileExistsAtPath:src isDirectory:&srcIsDir]) return rep;   // 源不存在 ⇒ absent
+ 
+@@ -297,13 +338,7 @@ NSDictionary *ameVDMExecuteItem(NSString *srcRoot, NSString *dstRoot,
+         if (conflictRels.count > 0) {
+             [errors addObject:@"存在未解决冲突，已保留源目录（不删除用户数据）"];
+         } else {
+-            BOOL allOk = YES;
+-            for (NSString *rel in files) {
+-                NSString *sf = (srcIsDir && rel.length) ? [src stringByAppendingPathComponent:rel] : src;
+-                NSString *df = (srcIsDir && rel.length) ? [dst stringByAppendingPathComponent:rel] : dst;
+-                if (![fm fileExistsAtPath:df] || ameVDMFileSize(sf) != ameVDMFileSize(df)) { allOk = NO; break; }
+-            }
+-            if (allOk) {
++            if (!errors.count && ameVDMVerifiedSource(src, dst, srcIsDir)) {
+                 NSError *e2 = nil;
+                 if ([fm removeItemAtPath:src error:&e2]) rep[@"removed"] = @YES;
+                 else [errors addObject:[NSString stringWithFormat:@"删除源失败: %@", e2.localizedDescription ?: @"?"]];
+diff --git a/Natives/VersionManagerViewController.m b/Natives/VersionManagerViewController.m
+index 6e5f1309..84e76481 100644
+--- a/Natives/VersionManagerViewController.m
++++ b/Natives/VersionManagerViewController.m
+@@ -1,3 +1,4 @@
++#include "AirGameDirLink.h"
+ #import "VersionManagerViewController.h"
+ // ★ [GLASS-LIQUID] 材质统一走风格层(AmeGlassEffect):iOS≥26 ⇒ 系统 UIGlassEffect
+ #import "UIKit+GlassSurface.h"
+@@ -1537,21 +1538,19 @@ static NSInteger const kSectionVersions    = 1;
+ - (void)switchGameDirTo:(NSString *)name {
+     if (getenv("DEMO_LOCK")) return;
+ 
+-    setPrefObject(@"general.game_directory", name);
+     NSString *multidirPath = [NSString stringWithFormat:@"%s/instances/%@", getenv("POJAV_HOME"), name];
+-    NSString *lasmPath = @(getenv("POJAV_GAME_DIR"));
+-    NSError *removeError = nil;
+-    [NSFileManager.defaultManager removeItemAtPath:lasmPath error:&removeError];
+-
+-    NSError *linkError = nil;
+-    BOOL linkOK = [NSFileManager.defaultManager createSymbolicLinkAtPath:lasmPath
+-                                                       withDestinationPath:multidirPath
+-                                                                     error:&linkError];
+-    if (!linkOK) {
+-        NSLog(@"[VersionMgr] createSymbolicLink failed: %@", linkError.localizedDescription);
++    NSString *lasmPath = [NSString stringWithFormat:@"%s/Library/Application Support/minecraft", getenv("POJAV_HOME")];
++    int failure = (!name.length || ![name isEqualToString:name.lastPathComponent] ||
++                   [name isEqualToString:@"."] || [name isEqualToString:@".."]) ? EINVAL :
++        AirSetGameDirLink(lasmPath.fileSystemRepresentation, multidirPath.fileSystemRepresentation);
++    if (failure != 0) {
++        NSError *linkError = [NSError errorWithDomain:NSPOSIXErrorDomain code:failure userInfo:nil];
++        NSLog(@"[VersionMgr] Preserved existing game directory: %@", linkError.localizedDescription);
+         [self showAlert:[NSString stringWithFormat:localize(@"i18n_str_1074", nil), linkError.localizedDescription]];
+         return;
+     }
++    setenv("POJAV_GAME_DIR", lasmPath.fileSystemRepresentation, 1);
++    setPrefObject(@"general.game_directory", name);
+     [NSFileManager.defaultManager changeCurrentDirectoryPath:lasmPath];
+     toggleIsolatedPref(NO);
+     [PLProfiles updateCurrent];
+diff --git a/Natives/main.m b/Natives/main.m
+index 1edce10e..82cbd161 100644
+--- a/Natives/main.m
++++ b/Natives/main.m
+@@ -1,3 +1,4 @@
++#include "AirGameDirLink.h"
+ #import <mach-o/dyld.h>
+ #import <spawn.h>
+ #import <sys/sysctl.h>
+@@ -404,8 +405,10 @@ void init_setupCustomControls() {
+ }
+ 
+ void init_setupMultiDir() {
+-    NSString *multidir = getPrefObject(@"general.game_directory");
+-    if (multidir.length == 0) {
++    id storedName = getPrefObject(@"general.game_directory");
++    NSString *multidir = [storedName isKindOfClass:NSString.class] ? storedName : nil;
++    if (multidir.length == 0 || ![multidir isEqualToString:multidir.lastPathComponent] ||
++        [multidir isEqualToString:@"."] || [multidir isEqualToString:@".."]) {
+         multidir = @"default";
+         setPrefObject(@"general.game_directory", multidir);
+         NSLog(@"[Pre-init] Game directory was not set. Defaulting to %@ for future use.\n", multidir);
+@@ -427,10 +430,19 @@ void init_setupMultiDir() {
+     for (NSString *dir in dirsToCreate) {
+         [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+     }
+-    [fm removeItemAtPath:lasmPath error:nil];
+-    [fm createSymbolicLinkAtPath:lasmPath withDestinationPath:multidirPath error:nil];
+-    [fm changeCurrentDirectoryPath:lasmPath];
+-    setenv("POJAV_GAME_DIR", lasmPath.UTF8String, 1);
++    int linkError = AirSetGameDirLink(lasmPath.fileSystemRepresentation, multidirPath.fileSystemRepresentation);
++    BOOL isDirectory = NO;
++    NSString *activePath = lasmPath;
++    if (linkError != 0) {
++        // Keep a legacy real directory active. If the alias is absent/broken,
++        // fall back to the real instance path without changing either tree.
++        if (![fm fileExistsAtPath:lasmPath isDirectory:&isDirectory] || !isDirectory) activePath = multidirPath;
++        NSLog(@"[Pre-init] Preserved game directory path; link error=%d, using %@", linkError, activePath);
++    }
++    if (![fm changeCurrentDirectoryPath:activePath]) {
++        NSLog(@"[Pre-init] Could not enter game directory %@", activePath);
++    }
++    setenv("POJAV_GAME_DIR", activePath.fileSystemRepresentation, 1);
+ }
+ 
+ void init_setupResolvConf() {
+diff --git a/Natives/AirGameDirLink.h b/Natives/AirGameDirLink.h
+new file mode 100644
+index 00000000..405b1be9
+--- /dev/null
++++ b/Natives/AirGameDirLink.h
+@@ -0,0 +1,44 @@
++#ifndef AIR_GAME_DIR_LINK_H
++#define AIR_GAME_DIR_LINK_H
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/* The caller supplies one stable compatibility path and an existing instance.
++   Never unlink the old path up front; it might be a real player-data folder. */
++static inline int AirSetGameDirLink(const char *alias, const char *target) {
++    struct stat targetInfo, old;
++    if (!alias || !target || alias[0] != '/' || target[0] != '/' || !strcmp(alias,target)) return EINVAL;
++    if (stat(target,&targetInfo) != 0) return errno;
++    if (!S_ISDIR(targetInfo.st_mode)) return ENOTDIR;
++    if (lstat(alias,&old) == 0) {
++        if (!S_ISLNK(old.st_mode)) return EEXIST;
++        struct stat existing;
++        if (stat(alias,&existing) == 0 && existing.st_dev == targetInfo.st_dev &&
++            existing.st_ino == targetInfo.st_ino) return 0;
++    } else if (errno != ENOENT) {
++        return errno;
++    }
++    const char *leaf = strrchr(alias,'/');
++    size_t parentLen = (size_t)(leaf - alias);
++    static const char dirTemplate[] = "/.air-game-link-XXXXXX";
++    if (parentLen == 0 || !leaf[1]) return EINVAL;
++    char *staging = malloc(parentLen + sizeof(dirTemplate) + sizeof("/link"));
++    if (!staging) return ENOMEM;
++    memcpy(staging,alias,parentLen);
++    memcpy(staging+parentLen,dirTemplate,sizeof(dirTemplate));
++    if (!mkdtemp(staging)) { int err=errno; free(staging); return err; }
++    size_t stagingLen = strlen(staging);
++    memcpy(staging+stagingLen,"/link",sizeof("/link"));
++    int result = 0;
++    if (symlink(target,staging) != 0 || rename(staging,alias) != 0) result=errno;
++    if (result) unlink(staging); /* staged scratch link, never the existing alias */
++    staging[stagingLen] = 0;
++    rmdir(staging);
++    free(staging);
++    return result;
++}
++#endif

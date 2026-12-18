@@ -1,0 +1,821 @@
+diff --git a/JavaApp/src/launcher/net/kdt/pojavlaunch/PojavLauncher.java b/JavaApp/src/launcher/net/kdt/pojavlaunch/PojavLauncher.java
+index 2772291..a8cde4e 100644
+--- a/JavaApp/src/launcher/net/kdt/pojavlaunch/PojavLauncher.java
++++ b/JavaApp/src/launcher/net/kdt/pojavlaunch/PojavLauncher.java
+@@ -168,14 +168,9 @@ public class PojavLauncher {
+         System.setProperty("com.mojang.renderpearl.forceNoOIT", "true");
+ 
+         // Setup Forge splash.properties
+-        File forgeSplashFile = new File(Tools.DIR_GAME_NEW, "config/splash.properties");
++        File forgeSplashFile = new File(Tools.DIR_GAME_PROFILE, "config/splash.properties");
+         if (System.getProperty("pojav.internal.keepForgeSplash") == null) {
+-            forgeSplashFile.getParentFile().mkdir();
+-            if (forgeSplashFile.exists()) {
+-                Tools.write(forgeSplashFile.getAbsolutePath(), Tools.read(forgeSplashFile.getAbsolutePath().replace("enabled=true", "enabled=false")));
+-            } else {
+-                Tools.write(forgeSplashFile.getAbsolutePath(), "enabled=false");
+-            }
++            Tools.disableForgeSplash(forgeSplashFile);
+         }
+ 
+         // 仅在显式选择 Vulkan 渲染器时设置 LWJGL Vulkan native 库名称，
+diff --git a/JavaApp/src/launcher/net/kdt/pojavlaunch/Tools.java b/JavaApp/src/launcher/net/kdt/pojavlaunch/Tools.java
+index 95bf2b9..90ad61b 100644
+--- a/JavaApp/src/launcher/net/kdt/pojavlaunch/Tools.java
++++ b/JavaApp/src/launcher/net/kdt/pojavlaunch/Tools.java
+@@ -13,8 +13,8 @@ import java.io.FileNotFoundException;
+ import java.io.FileOutputStream;
+ import java.io.FileWriter;
+ import java.io.InputStream;
++import java.io.InputStreamReader;
+ import java.io.IOException;
+-import java.io.InputStream;
+ import java.io.OutputStream;
+ import java.io.PrintWriter;
+ import java.io.StringWriter;
+@@ -24,6 +24,7 @@ import java.net.HttpURLConnection;
+ import java.net.URL;
+ import java.net.URLClassLoader;
+ import java.nio.charset.Charset;
++import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.List;
+@@ -202,72 +203,59 @@ public final class Tools {
+      * - serverIp 为 null 或空字符串时直接返回原参数
+      */
+     private static String[] appendServerArgs(String[] args, String serverIp, String versionId) {
+-        if (serverIp == null || serverIp.isEmpty()) {
+-            return args;
+-        }
+-        String trimmed = serverIp.trim();
+-        if (trimmed.isEmpty()) {
+-            return args;
+-        }
+-
+-        String host = null;
+-        String port = "25565"; // 默认端口
+-
+-        // 地址解析：支持 host / host:port / [ipv6]:port
+-        if (trimmed.startsWith("[")) {
+-            // IPv6 形如 [::1]:25565 或 [::1]
+-            int close = trimmed.indexOf("]");
+-            if (close <= 0) {
+-                System.err.println("[Tools] Invalid server address (unterminated IPv6 bracket): " + serverIp);
+-                return args;
+-            }
+-            host = trimmed.substring(1, close);
+-            if (close + 1 < trimmed.length()) {
+-                // 括号后应跟 :port
+-                String rest = trimmed.substring(close + 1);
+-                if (rest.startsWith(":")) {
+-                    String portStr = rest.substring(1);
+-                    if (!portStr.isEmpty()) {
+-                        port = portStr;
+-                    }
+-                } else if (!rest.isEmpty()) {
+-                    System.err.println("[Tools] Invalid server address (unexpected chars after IPv6 bracket): " + serverIp);
+-                    return args;
+-                }
++        if (serverIp == null || serverIp.trim().isEmpty()) return args;
++        final String address = serverIp.trim();
++        String host = address, port = "25565";
++        if (address.startsWith("[")) {
++            int close = address.indexOf(']');
++            if (close < 2) return invalidServer(args);
++            host = address.substring(1, close);
++            if (host.indexOf(':') < 0) return invalidServer(args);
++            if (close + 1 < address.length()) {
++                if (address.charAt(close + 1) != ':') return invalidServer(args);
++                port = address.substring(close + 2);
+             }
+         } else {
+-            // 普通地址：以最后一个 : 分割端口
+-            int lastColon = trimmed.lastIndexOf(":");
+-            if (lastColon > 0) {
+-                host = trimmed.substring(0, lastColon);
+-                String portStr = trimmed.substring(lastColon + 1);
+-                if (!portStr.isEmpty()) {
+-                    port = portStr;
+-                }
+-            } else {
+-                host = trimmed;
++            int colon = address.indexOf(':');
++            if (colon >= 0 && colon == address.lastIndexOf(':')) {
++                host = address.substring(0, colon);
++                port = address.substring(colon + 1);
+             }
++            // Multiple colons without brackets represent a bare IPv6 host.
+         }
+-
+-        if (host == null || host.isEmpty()) {
+-            System.err.println("[Tools] Invalid server address (empty host): " + serverIp);
+-            return args;
++        if (host.isEmpty() || host.matches(".*[\\s/\\[\\]].*") || !port.matches("[0-9]{1,5}")) {
++            return invalidServer(args);
+         }
+-
+-        List<String> argList = new ArrayList<String>(Arrays.asList(args));
+-        // 版本判定：MC < 1.20 用 --server/--port，MC >= 1.20 用 --quickPlayMultiplayer
+-        if (versionId.compareTo("1.20") < 0) {
+-            argList.add("--server");
+-            argList.add(host);
+-            argList.add("--port");
+-            argList.add(port);
+-            System.out.println("[Tools] Auto-join server (legacy): " + host + ":" + port);
++        int portNumber = Integer.parseInt(port);
++        if (portNumber < 1 || portNumber > 65535) return invalidServer(args);
++
++        List<String> result = new ArrayList<>(Arrays.asList(args));
++        if (isQuickPlayRelease(versionId)) {
++            String quickHost = host.indexOf(':') >= 0 ? "[" + host + "]" : host;
++            result.add("--quickPlayMultiplayer");
++            result.add(quickHost + ":" + portNumber);
+         } else {
+-            argList.add("--quickPlayMultiplayer");
+-            argList.add(host + ":" + port);
+-            System.out.println("[Tools] Auto-join server (quickPlay): " + host + ":" + port);
++            result.add("--server");
++            result.add(host);
++            result.add("--port");
++            result.add(Integer.toString(portNumber));
+         }
+-        return argList.toArray(new String[0]);
++        return result.toArray(new String[0]);
++    }
++
++    private static String[] invalidServer(String[] args) {
++        System.err.println("[Tools] Ignoring invalid auto-join server address");
++        return args;
++    }
++
++    private static boolean isQuickPlayRelease(String id) {
++        if (id == null) return false;
++        // The caller supplies the resolved base (not the Fabric/Forge profile ID).
++        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
++            "^(\\d{1,3})[.](\\d{1,3})(?:[.-].*)?$").matcher(id);
++        if (!m.matches()) return false;
++        int major = Integer.parseInt(m.group(1)), minor = Integer.parseInt(m.group(2));
++        return major > 1 || (major == 1 && minor >= 20);
+     }
+ 
+     public static String fromStringArray(String[] strArr) {
+@@ -572,13 +560,13 @@ createLibraryInfo(libItem);
+     }
+     
+     public static String convertStream(InputStream inputStream, Charset charset) throws IOException {
+-        String out = "";
+-        int len;
+-        byte[] buf = new byte[512];
+-        while((len = inputStream.read(buf))!=-1) {
+-            out += new String(buf,0,len,charset);
+-        }
+-        return out;
++        // A byte chunk may end halfway through an encoded character.
++        InputStreamReader reader = new InputStreamReader(inputStream, charset);
++        StringBuilder text = new StringBuilder();
++        char[] chars = new char[2048];
++        int n;
++        while ((n = reader.read(chars)) != -1) text.append(chars, 0, n);
++        return text.toString();
+     }
+ 
+     public static void copy(final InputStream input, final OutputStream output) throws IOException {
+@@ -611,17 +599,26 @@ createLibraryInfo(libItem);
+     }
+ 
+     public static String read(InputStream is) throws IOException {
+-        String out = "";
+-        int len;
+-        byte[] buf = new byte[512];
+-        while((len = is.read(buf))!=-1) {
+-            out += new String(buf,0,len);
+-        }
+-        return out;
++        return convertStream(is, StandardCharsets.UTF_8);
+     }
+ 
+     public static String read(String path) throws IOException {
+-        return read(new FileInputStream(path));
++        try (FileInputStream input = new FileInputStream(path)) {
++            return read(input);
++        }
++    }
++
++    // Only update the running instance's Forge splash setting. Preserve the
++    // rest of an existing file, including comments and newline style.
++    static void disableForgeSplash(File config) throws IOException {
++        if (!config.exists()) {
++            write(config.getAbsolutePath(), "enabled=false");
++            return;
++        }
++        String before = read(config.getAbsolutePath());
++        String after = before.replaceAll(
++            "(?m)^([ \t]*enabled[ \t]*[=:][ \t]*)true([ \t]*)(\r?)$", "$1false$2$3");
++        if (!after.equals(before)) write(config.getAbsolutePath(), after);
+     }
+ 
+     public static void write(String path, byte[] content) throws IOException
+@@ -636,6 +633,6 @@ createLibraryInfo(libItem);
+     }
+ 
+     public static void write(String path, String content) throws IOException {
+-        write(path, content.getBytes());
++        write(path, content.getBytes(StandardCharsets.UTF_8));
+     }
+ }
+diff --git a/JavaApp/src/launcher/net/kdt/pojavlaunch/utils/MCOptionUtils.java b/JavaApp/src/launcher/net/kdt/pojavlaunch/utils/MCOptionUtils.java
+index e8fb97a..879b3c6 100644
+--- a/JavaApp/src/launcher/net/kdt/pojavlaunch/utils/MCOptionUtils.java
++++ b/JavaApp/src/launcher/net/kdt/pojavlaunch/utils/MCOptionUtils.java
+@@ -68,11 +68,8 @@ public class MCOptionUtils
+     public static void remove(String key) {
+         if (mLineList == null) return;
+         String prefix = key + ":";
+-        for (int i = 0; i < mLineList.size(); i++) {
+-            if (mLineList.get(i).startsWith(prefix)) {
+-                mLineList.remove(i);
+-                return;
+-            }
++        for (Iterator<String> it = mLineList.iterator(); it.hasNext();) {
++            if (it.next().startsWith(prefix)) it.remove();
+         }
+     }
+ 
+@@ -80,7 +77,8 @@ public class MCOptionUtils
+         if (mLineList == null){
+             load();
+         }
+-        for (int i = 0; i < mLineList.size(); i++) {
++        // Minecraft uses the last occurrence in a file with duplicate keys.
++        for (int i = mLineList.size() - 1; i >= 0; i--) {
+             String line = mLineList.get(i);
+             if (line.startsWith(key + ":")) {
+                 String value = mLineList.get(i);
+diff --git a/Natives/AccountListViewController.m b/Natives/AccountListViewController.m
+index 02a2da6..e3db8e5 100644
+--- a/Natives/AccountListViewController.m
++++ b/Natives/AccountListViewController.m
+@@ -444,6 +444,7 @@
+     if (self.ameLoginInFlight) return;
+     [self ameSetLoginInFlight:YES];
+     NSUInteger generation = ++self.ameAuthGeneration;
++    BaseAuthenticator *previous = BaseAuthenticator.current;
+ 
+     UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
+     [self addActivityIndicatorTo:cell];
+@@ -452,6 +453,7 @@
+         dispatch_async(dispatch_get_main_queue(), ^(){
+             // ★ [ACCT-DUP] 回调侧防重：只接受本次登录(generation)的回调，丢弃上一次登录的迟到回调。
+             if (generation != self.ameAuthGeneration) return;
++            if (!success) [BaseAuthenticator setCurrent:previous];
+             [self callbackMicrosoftAuth:status success:success forCell:cell];
+         });
+     };
+diff --git a/Natives/AirCustomJvmFlags.h b/Natives/AirCustomJvmFlags.h
+new file mode 100644
+index 0000000..0dcd000
+--- /dev/null
++++ b/Natives/AirCustomJvmFlags.h
+@@ -0,0 +1,45 @@
++#ifndef AIR_CUSTOM_JVM_FLAGS_H
++#define AIR_CUSTOM_JVM_FLAGS_H
++#include <stddef.h>
++
++static inline int AirJvmSpace(char c) {
++    return c == ' ' || c == '\r' || c == '\n' || c == '\t';
++}
++
++// Retain Air's existing free-form -Dkey=some value behavior. A whitespace-
++// separated dash begins a new argument only when it is outside a quoted
++// value. No shell is invoked; no variables or command syntax expand.
++static inline int AirNextJvmFlag(const char **cursor, char *out, size_t capacity) {
++    const char *s = *cursor;
++    while (AirJvmSpace(*s)) ++s;
++    if (!*s) { *cursor = s; return 0; }
++    if (*s != '-' || !s[1] || !capacity) return -1;
++
++    char quote = 0;
++    size_t n = 0, end = 0;
++    for (; *s; ++s) {
++        char c = *s;
++        if (quote) {
++            if (c == quote) { quote = 0; continue; }
++            if (c == '\\' && (s[1] == quote || s[1] == '\\')) c = *++s;
++        } else {
++            if ((c == '\'' || c == '"') && n &&
++                (out[n-1] == '=' || out[n-1] == ':' || AirJvmSpace(out[n-1]))) {
++                quote = c; continue;
++            }
++            if (AirJvmSpace(c)) {
++                const char *next = s;
++                while (AirJvmSpace(*next)) ++next;
++                if (!*next || *next == '-') break;
++            }
++        }
++        if (n + 1 >= capacity) return -1;
++        out[n++] = c;
++        if (quote || !AirJvmSpace(c)) end = n;
++    }
++    if (quote || end <= 1) return -1;
++    out[end] = '\0';
++    *cursor = s;
++    return 1;
++}
++#endif
+diff --git a/Natives/JavaLauncher.m b/Natives/JavaLauncher.m
+index 22bd14e..88b7414 100644
+--- a/Natives/JavaLauncher.m
++++ b/Natives/JavaLauncher.m
+@@ -33,6 +33,7 @@
+ 
+ #import "ios_uikit_bridge.h"
+ #include "AirJvmPreflight.h"
++#include "AirCustomJvmFlags.h"
+ #import "JavaLauncher.h"
+ #import "AirFabricDiagnosis.h"
+ #import "LauncherPreferences.h"
+@@ -826,55 +827,24 @@ void init_loadMobileGluesConfig() {
+     }
+ }
+ 
+-void init_loadCustomJvmFlags(int* argc, const char** argv) {
+-    NSString *jvmargs = [PLProfiles resolveKeyForCurrentProfile:@"javaArgs"];
+-    if (jvmargs == nil) return;
+-    // Make the separator happy
+-    jvmargs = [jvmargs stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+-    jvmargs = [@" " stringByAppendingString:jvmargs];
+-
+-    // 关键修复（N3+N4）：retainedCustomFlags 强引用所有自定义 JVM flag 字符串，
+-    // 防止 [@"-" stringByAppendingString:jvmarg].UTF8String 返回的 C 字符串悬垂。
+-    //
+-    // 之前 argv[*argc] = [@"-" stringByAppendingString:jvmarg].UTF8String 直接取临时
+-    // NSString 的 UTF8String，autoreleased NSString 在 runloop drain 后会释放，
+-    // 导致 argv 中的指针悬垂。虽然 launchJava 通常在 JVM 启动前不会 drain autoreleasepool，
+-    // 但这是脆弱的隐式依赖。retainedCustomFlags 作为静态变量，生命周期覆盖整个进程，
+-    // 保证字符串在 pJLI_Launch 调用期间有效。
+-    static NSMutableArray<NSString *> *retainedCustomFlags = nil;
+-    if (retainedCustomFlags == nil) {
+-        retainedCustomFlags = [NSMutableArray array];
+-    }
+-    // 注意：不清空 retainedCustomFlags，因为 launchJava 在进程生命周期内只调用一次。
+-    // 如果未来变为可多次调用，需要在调用前清空。
+-
+-    NSLog(@"[JavaLauncher] Reading custom JVM flags");
+-    NSArray *argsToPurge = @[@"Xms", @"Xmx", @"d32", @"d64"];
+-    for (NSString *arg in [jvmargs componentsSeparatedByString:@" -"]) {
+-        NSString *jvmarg = [arg stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+-        if (jvmarg.length == 0) continue;
+-        BOOL ignore = NO;
+-        for (NSString *argToPurge in argsToPurge) {
+-            if ([jvmarg hasPrefix:argToPurge]) {
+-                NSLog(@"[JavaLauncher] Ignored JVM flag: -%@", jvmarg);
+-                ignore = YES;
+-                break;
+-            }
+-        }
+-        if (ignore) continue;
+-
+-        // N3 边界检查：argv 数组大小由调用方决定（margv[1000]），这里做防御性检查
+-        if (*argc + 1 >= 1000) {
+-            NSLog(@"[JavaLauncher] Warning: margv reached limit (1000), discarding custom JVM flag: -%@", jvmarg);
+-            continue;
+-        }
+-        NSString *flagStr = [@"-" stringByAppendingString:jvmarg];
+-        [retainedCustomFlags addObject:flagStr];
+-        ++*argc;
+-        argv[*argc] = flagStr.UTF8String;
+-
+-        if ([flagStr hasPrefix:@"-javaagent:"]) NSLog(@"[JavaLauncher] Added custom Java agent");
+-        else NSLog(@"[JavaLauncher] Added custom JVM flag: %s", argv[*argc]);
++static NSArray<NSString *> *airCustomJvmFlags(void) {
++    id raw = [PLProfiles resolveKeyForCurrentProfile:@"javaArgs"];
++    if (!raw) return @[];
++    if (![raw isKindOfClass:NSString.class]) return nil;
++    NSString * __attribute__((objc_precise_lifetime)) input = raw;
++    const char *cursor = input.UTF8String;
++    if (!cursor || strlen(cursor) != [input lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return nil;
++    NSMutableData *scratch = [NSMutableData dataWithLength:strlen(cursor) + 1];
++    NSMutableArray<NSString *> *flags = [NSMutableArray array];
++    while (YES) {
++        int result = AirNextJvmFlag(&cursor, scratch.mutableBytes, scratch.length);
++        if (result == 0) return flags;
++        if (result < 0) return nil;
++        NSString *flag = [NSString stringWithUTF8String:scratch.bytes];
++        if (!flag) return nil;
++        if ([flag hasPrefix:@"-Xms"] || [flag hasPrefix:@"-Xmx"] ||
++            [flag isEqual:@"-d32"] || [flag isEqual:@"-d64"]) continue;
++        [flags addObject:flag];
+     }
+ }
+ 
+@@ -2403,8 +2373,18 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
+         }
+     }
+ 
++    NSArray<NSString *> *customFlags = airCustomJvmFlags();
++    // Reserve room for launcher-injected options, classpath and game args.
++    if (!customFlags || customFlags.count + margc + 1 > 960) {
++        UIKit_returnToSplitView();
++        showDialog(localize(@"Error", nil), @"Check custom JVM arguments for unmatched quotes, invalid syntax, or too many options.");
++        return 1;
++    }
+     int firstManualJvmArg = margc + 1;
+-    init_loadCustomJvmFlags(&margc, (const char **)margv);
++    for (NSString *flag in customFlags) {
++        // Options may contain private values. Do not write them to the log.
++        PUSH_MARGV_FORMAT(@"%@", flag);
++    }
+     int lastManualJvmArg = margc;
+     NSLog(@"[Init] Found JLI lib");
+ 
+diff --git a/Natives/LauncherNavigationController.m b/Natives/LauncherNavigationController.m
+index 4ae20d7..7283eaf 100644
+--- a/Natives/LauncherNavigationController.m
++++ b/Natives/LauncherNavigationController.m
+@@ -197,12 +197,11 @@ static void *ProgressObserverContext = &ProgressObserverContext;
+         // Perform token refreshment on startup
+         [self setInteractionEnabled:NO forDownloading:NO];
+         id callback = ^(id status, BOOL success) {
+-            status = [status description];
+-            if (status == nil) {
+-                [self setInteractionEnabled:YES forDownloading:NO];
+-            } else if (!success) {
+-                showDialog(localize(@"Error", nil), status);
+-            }
++            NSString *message = [status description];
++            // Progress is a successful callback with a message. Both terminal
++            // outcomes restore interaction so the user can change accounts.
++            if (!success || !message.length) [self setInteractionEnabled:YES forDownloading:NO];
++            if (!success && message.length) showDialog(localize(@"Error", nil), message);
+         };
+         [BaseAuthenticator.current refreshTokenWithCallback:callback];
+     }
+diff --git a/Natives/LauncherPreferences.m b/Natives/LauncherPreferences.m
+index e212460..88af0f1 100644
+--- a/Natives/LauncherPreferences.m
++++ b/Natives/LauncherPreferences.m
+@@ -296,8 +296,20 @@ UIEdgeInsets getDefaultSafeArea() {
+ static BOOL ameJREHomeLooksValid(NSString *dir) {
+     if (dir.length == 0) return NO;
+     NSFileManager *fm = NSFileManager.defaultManager;
+-    return [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"release"]] &&
+-           [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"lib/server/libjvm.dylib"]];
++    // A runtime needs regular, readable release/JVM/JLI files. Otherwise
++    // the selection can mask a usable fallback and fail at dlopen later.
++    NSArray<NSString *> *required = @[@"release", @"lib/server/libjvm.dylib"];
++    for (NSString *relative in required) {
++        NSString *file = [dir stringByAppendingPathComponent:relative];
++        BOOL isDir = NO;
++        if (![fm fileExistsAtPath:file isDirectory:&isDir] || isDir || ![fm isReadableFileAtPath:file]) return NO;
++    }
++    for (NSString *relative in @[@"lib/libjli.dylib", @"lib/jli/libjli.dylib"]) {
++        NSString *file = [dir stringByAppendingPathComponent:relative];
++        BOOL isDir = NO;
++        if ([fm fileExistsAtPath:file isDirectory:&isDir] && !isDir && [fm isReadableFileAtPath:file]) return YES;
++    }
++    return NO;
+ }
+ 
+ // ★ [JRE-NEST] 归一化层级：解包若“多套一层”(如 java-8-openjdk/jre8-…/lib/…)，
+@@ -316,7 +328,7 @@ static NSString *ameNormalizeJREHome(NSString *dir) {
+             return cand;
+         }
+     }
+-    NSLog(@"★ [JRE-NEST] ERROR: %@ 缺 release / lib/server/libjvm.dylib，实际布局:", dir);
++    NSLog(@"★ [JRE-NEST] ERROR: %@ 缺 release / libjvm / libjli，实际布局:", dir);
+     for (NSString *s in subs) NSLog(@"★ [JRE-NEST]     %@", s);
+     return nil;
+ }
+diff --git a/Natives/authenticator/BaseAuthenticator.m b/Natives/authenticator/BaseAuthenticator.m
+index 4a4a081..20239a0 100644
+--- a/Natives/authenticator/BaseAuthenticator.m
++++ b/Natives/authenticator/BaseAuthenticator.m
+@@ -415,10 +415,8 @@ static NSInteger ameFindRoot(NSMutableArray<NSNumber *> *parent, NSInteger x) {
+         // 字段回填 + 删除其余
+         NSMutableDictionary *keepData = nodes[keepIdx][@"data"];
+         NSMutableArray<NSString *> *removedIds = [NSMutableArray array];
+-        BOOL selectedSurvives = NO;
+         for (NSNumber *idxN in g) {
+             NSInteger idx = idxN.integerValue;
+-            if ([nodes[idx][@"id"] isEqualToString:selected]) selectedSurvives = YES;
+             if (idx == keepIdx) continue;
+             NSDictionary *other = nodes[idx][@"data"];
+             for (NSString *k in other) {
+@@ -431,21 +429,30 @@ static NSInteger ameFindRoot(NSMutableArray<NSNumber *> *parent, NSInteger x) {
+                     keepData[k] = val;   // ★ 补齐保留条缺失的字段（令牌/头像/xuid…）
+                 }
+             }
++        }
++        // Keep every original if the merged account cannot be persisted.
++        NSError *saveError = saveJSONToFile(keepData, nodes[keepIdx][@"path"]);
++        if (saveError) {
++            NSLog(@"[Accounts] Could not save merged account; keeping duplicates: %@", saveError.localizedDescription);
++            continue;
++        }
++        for (NSNumber *idxN in g) {
++            NSInteger idx = idxN.integerValue;
++            if (idx == keepIdx) continue;
+             if ([fm removeItemAtPath:nodes[idx][@"path"] error:nil]) {
+                 removed++;
+                 [removedIds addObject:nodes[idx][@"id"]];
+             }
+         }
+-        saveJSONToFile(keepData, nodes[keepIdx][@"path"]);   // 回填后写回
+ 
+         NSLog(@"[ACCT-DUP-MS] merged group key=%@ keep=%@ removed(%lu)=%@",
+               keyLog.length > 0 ? keyLog : @"(multi)",
+               nodes[keepIdx][@"id"], (unsigned long)removedIds.count, removedIds);
+ 
+         // selected_account 指向被删项 ⇒ 重定向到保留项（同一账户）
+-        if (selected.length > 0 && !selectedSurvives &&
+-            ![nodes[keepIdx][@"id"] isEqualToString:selected]) {
+-            setPrefObject(@"internal.selected_account", nodes[keepIdx][@"id"]);
++        if (selected.length > 0 && [removedIds containsObject:selected]) {
++            selected = nodes[keepIdx][@"id"];
++            setPrefObject(@"internal.selected_account", selected);
+         }
+     }
+     if (removed > 0) {
+@@ -584,17 +591,15 @@ static NSInteger ameFindRoot(NSMutableArray<NSNumber *> *parent, NSInteger x) {
+             dupId = [BaseAuthenticator existingAccountIdForIdentityKey:identityKey excluding:accountId];
+         }
+     }
++    NSString *dupPath = nil;
+     if (dupId.length > 0) {
+-        NSString *dupPath = [accountsDir stringByAppendingPathComponent:
++        dupPath = [accountsDir stringByAppendingPathComponent:
+             [dupId stringByAppendingPathExtension:@"json"]];
+         if (![[NSFileManager defaultManager] fileExistsAtPath:newPath]) {
+             accountId = dupId;
+             self.authData[@"accountId"] = dupId;
+             newPath = dupPath;
+         }
+-        if (![dupPath isEqualToString:newPath]) {
+-            [[NSFileManager defaultManager] removeItemAtPath:dupPath error:nil];
+-        }
+     }
+ 
+     error = saveJSONToFile(self.authData, newPath);
+@@ -602,6 +607,9 @@ static NSInteger ameFindRoot(NSMutableArray<NSNumber *> *parent, NSInteger x) {
+     if (error != nil) {
+         showDialog(@"Error while saving file", error.localizedDescription);
+     } else {
++        if (dupPath && ![dupPath isEqualToString:newPath]) {
++            [[NSFileManager defaultManager] removeItemAtPath:dupPath error:nil];
++        }
+         // 保存选中的账户（accountId），确保重启后能恢复登录状态
+         setPrefObject(@"internal.selected_account", accountId);
+     }
+diff --git a/Natives/authenticator/MicrosoftAuthenticator.m b/Natives/authenticator/MicrosoftAuthenticator.m
+index 3e14aae..26e2e00 100644
+--- a/Natives/authenticator/MicrosoftAuthenticator.m
++++ b/Natives/authenticator/MicrosoftAuthenticator.m
+@@ -311,15 +311,16 @@ static NSError *AmeStepError(NSString *stepName, NSString *hint, NSInteger code,
+ }
+ 
+ - (void)refreshTokenWithCallback:(Callback)callback {
+-    // Move tokens to keychain if we haven't
+-    if (!self.tokenData) {
+-        showDialog(localize(@"Error", nil), @"Failed to load account tokens from keychain");
+-        callback(nil, YES);
++    NSDictionary *tokens = self.tokenData;
++    NSString *refreshToken = [tokens[@"refreshToken"] isKindOfClass:NSString.class] ? tokens[@"refreshToken"] : nil;
++    NSString *accessToken = [tokens[@"accessToken"] isKindOfClass:NSString.class] ? tokens[@"accessToken"] : nil;
++    if (!refreshToken.length || !accessToken.length) {
++        callback(@"Account tokens could not be loaded. Sign in with Microsoft again.", NO);
+         return;
+     }
+ 
+     if ([NSDate.date timeIntervalSince1970] > [self.authData[@"expiresAt"] longValue]) {
+-        [self acquireAccessToken:self.tokenData[@"refreshToken"] refresh:YES callback:callback];
++        [self acquireAccessToken:refreshToken refresh:YES callback:callback];
+     } else {
+         callback(nil, YES);
+     }
+@@ -350,6 +351,7 @@ static NSError *AmeStepError(NSString *stepName, NSString *hint, NSInteger code,
+ }
+ 
+ + (NSDictionary *)tokenDataOfProfile:(NSString *)profile {
++    if (![profile isKindOfClass:NSString.class] || !profile.length) return nil;
+     NSDictionary *dict = [MicrosoftAuthenticator keychainQueryForKey:profile extraInfo:@{
+         (id)kSecMatchLimit: (id)kSecMatchLimitOne,
+         (id)kSecReturnData: (id)kCFBooleanTrue
+@@ -357,13 +359,16 @@ static NSError *AmeStepError(NSString *stepName, NSString *hint, NSInteger code,
+     CFTypeRef result = nil;
+     OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)dict, &result);
+     if (status == errSecSuccess) {
+-        return [NSKeyedUnarchiver unarchivedObjectOfClass:NSDictionary.class fromData:(__bridge NSData *)result error:nil];
++        NSData *data = CFBridgingRelease(result);
++        NSSet *classes = [NSSet setWithObjects:NSDictionary.class, NSString.class, nil];
++        return [NSKeyedUnarchiver unarchivedObjectOfClasses:classes fromData:data error:nil];
+     } else {
+         return nil;
+     }
+ }
+ 
+ + (void)clearTokenDataOfProfile:(NSString *)profile {
++    if (![profile isKindOfClass:NSString.class] || !profile.length) return;
+     NSDictionary *dict = [MicrosoftAuthenticator keychainQueryForKey:profile extraInfo:nil];
+     SecItemDelete((__bridge CFDictionaryRef)dict);
+ }
+@@ -377,12 +382,24 @@ static NSError *AmeStepError(NSString *stepName, NSString *hint, NSInteger code,
+         @"accessToken": accessToken,
+         @"refreshToken": refreshToken,
+     } requiringSecureCoding:YES error:nil];
+-    NSDictionary *dict = [MicrosoftAuthenticator keychainQueryForKey:self.authData[@"xuid"] extraInfo:@{
++    NSString *xuid = self.authData[@"xuid"];
++    if (![xuid isKindOfClass:NSString.class] || !xuid.length || !data) return NO;
++    NSDictionary *query = [MicrosoftAuthenticator keychainQueryForKey:xuid extraInfo:nil];
++    NSDictionary *values = @{
+         (id)kSecAttrAccessible: (id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+         (id)kSecValueData: data
+-    }];
+-    SecItemDelete((__bridge CFDictionaryRef)dict);
+-    OSStatus status = SecItemAdd((__bridge CFDictionaryRef)dict, NULL);
++    };
++    // Update in place. If the keychain is locked or the write fails, don't
++    // delete the last working tokens before reporting the failure.
++    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)values);
++    if (status == errSecItemNotFound) {
++        NSMutableDictionary *add = [query mutableCopy];
++        [add addEntriesFromDictionary:values];
++        status = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
++        if (status == errSecDuplicateItem) {
++            status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)values);
++        }
++    }
+     return status == errSecSuccess;
+ }
+ 
+diff --git a/Natives/authenticator/MinecraftAccountJNI.m b/Natives/authenticator/MinecraftAccountJNI.m
+index baa73df..5b01f32 100644
+--- a/Natives/authenticator/MinecraftAccountJNI.m
++++ b/Natives/authenticator/MinecraftAccountJNI.m
+@@ -2,16 +2,9 @@
+ #include "jni.h"
+ 
+ JNIEXPORT jstring JNICALL Java_net_kdt_pojavlaunch_value_MinecraftAccount_getAccessTokenFromKeychain(JNIEnv *env, jclass clazz, jstring xuid) {
+-    // This function should only be called once
+-    static BOOL called = NO;
+-    if (called) {
+-        // ★ [DEMINE] 原为 abort()：一旦该 JNI 被第二次调用(重复登录 / 多账号 token
+-        //   刷新)，整个进程立即死。下面只是再次查 keychain，幂等 ⇒ 降级为记日志并继续。
+-        NSLog(@"[DEMINE] getAccessTokenFromKeychain called more than once; continuing (previously aborted)");
+-    }
+-    called = YES;
+-
++    if (!xuid) return (*env)->NewStringUTF(env, "");
+     const char *xuidC = (*env)->GetStringUTFChars(env, xuid, 0);
++    if (!xuidC) return NULL; // JVM has reported an allocation failure.
+     NSString *accessToken = [NSClassFromString(@"MicrosoftAuthenticator") tokenDataOfProfile:@(xuidC)][@"accessToken"];
+     (*env)->ReleaseStringUTFChars(env, xuid, xuidC);
+     // ★ [DEMINE] 原直接把 accessToken.UTF8String 交给 NewStringUTF；MicrosoftAuthenticator
+diff --git a/tests/AirLauncherBootstrapTest.java b/tests/AirLauncherBootstrapTest.java
+new file mode 100644
+index 0000000..9ab618f
+--- /dev/null
++++ b/tests/AirLauncherBootstrapTest.java
+@@ -0,0 +1,61 @@
++package net.kdt.pojavlaunch;
++
++import java.io.*;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.*;
++import java.util.Arrays;
++import java.lang.reflect.Method;
++import net.kdt.pojavlaunch.utils.MCOptionUtils;
++
++public final class AirLauncherBootstrapTest {
++    private static void eq(Object expected, Object actual) {
++        if (!java.util.Objects.equals(expected, actual))
++            throw new AssertionError("Expected " + expected + ", got " + actual);
++    }
++
++    private static void args(Method fn, String version, String address, String ...expected) throws Exception {
++        String[] result = (String[]) fn.invoke(null, new String[0], address, version);
++        eq(Arrays.asList(expected), Arrays.asList(result));
++    }
++
++    public static void main(String[] args) throws Exception {
++        String prefix = String.join("", java.util.Collections.nCopies(511, "a"));
++        String unicode = prefix + "ç🐈";
++        ByteArrayInputStream stream = new ByteArrayInputStream(unicode.getBytes(StandardCharsets.UTF_8));
++        eq(unicode, Tools.convertStream(stream));
++        Path metadata = Paths.get(Tools.DIR_GAME_PROFILE, "fixture.json");
++        Tools.write(metadata.toString(), unicode);
++        eq(unicode, Tools.read(metadata.toString()));
++
++        File splash = new File(Tools.DIR_GAME_PROFILE, "config/splash.properties");
++        Tools.disableForgeSplash(splash);
++        eq("enabled=false", Tools.read(splash.getPath()));
++        String recording = "# Çeşit\r\nprogress=2\r\nenabled = true\r\nother=enabled=true\r\n";
++        Tools.write(splash.getPath(), recording);
++        Tools.disableForgeSplash(splash);
++        eq(recording.replace(" = true", " = false"), Tools.read(splash.getPath()));
++
++        Path options = Paths.get(Tools.DIR_GAME_PROFILE, "options.txt");
++        Files.write(options, ("graphicsApi:prefer_opengl\n" + "graphicsApi:prefer_vulkan\n" +
++            "key_key.forward:key.keyboard.w\n").getBytes(StandardCharsets.UTF_8));
++        MCOptionUtils.load();
++        eq("prefer_vulkan", MCOptionUtils.get("graphicsApi"));
++        MCOptionUtils.remove("graphicsApi");
++        MCOptionUtils.save();
++        MCOptionUtils.load();
++        eq(null, MCOptionUtils.get("graphicsApi"));
++        eq("key.keyboard.w", MCOptionUtils.get("key_key.forward"));
++
++        Method join = Tools.class.getDeclaredMethod("appendServerArgs", String[].class, String.class, String.class);
++        join.setAccessible(true);
++        args(join, "1.9", "example.test", "--server", "example.test", "--port", "25565");
++        args(join, "1.19.4", "example.test:25566", "--server", "example.test", "--port", "25566");
++        args(join, "1.20.1", "example.test", "--quickPlayMultiplayer", "example.test:25565");
++        args(join, "26.3", "[::1]:25566", "--quickPlayMultiplayer", "[::1]:25566");
++        args(join, "26.4", "2001:db8::1", "--quickPlayMultiplayer", "[2001:db8::1]:25565");
++        args(join, "26.4", "example.test:-1");
++        args(join, "26.4", "[::1]:65536");
++        args(join, "26.4", "[::1");
++        System.out.println("PASS: Java launch bootstrap regressions");
++    }
++}
+diff --git a/tests/air_custom_jvm_flags.c b/tests/air_custom_jvm_flags.c
+new file mode 100644
+index 0000000..56d708d
+--- /dev/null
++++ b/tests/air_custom_jvm_flags.c
+@@ -0,0 +1,25 @@
++#include "AirCustomJvmFlags.h"
++#include "AirJvmPreflight.h"
++#include <assert.h>
++
++static void expect(const char **cursor, char *flag, const char *expected) {
++    assert(AirNextJvmFlag(cursor, flag, 512) == 1);
++    assert(strcmp(flag, expected) == 0);
++}
++
++int main(void) {
++    char flag[512], jar[PATH_MAX];
++    const char *cursor = " \t-javaagent:\"agents/a - b.jar\"=key=\"value - x\" \n\t-Dtest=unquoted word -Dlang=Türkçe";
++    expect(&cursor, flag, "-javaagent:agents/a - b.jar=key=value - x");
++    assert(AirMissingAgent(flag, jar, sizeof(jar)) && strcmp(jar, "agents/a - b.jar") == 0);
++    expect(&cursor, flag, "-Dtest=unquoted word");
++    expect(&cursor, flag, "-Dlang=Türkçe");
++    assert(AirNextJvmFlag(&cursor, flag, sizeof(flag)) == 0);
++    cursor = "-javaagent:\"unfinished";
++    assert(AirNextJvmFlag(&cursor, flag, sizeof(flag)) == -1);
++    cursor = "missing-dash";
++    assert(AirNextJvmFlag(&cursor, flag, sizeof(flag)) == -1);
++    cursor = "-Dfoo=abcdef";
++    assert(AirNextJvmFlag(&cursor, flag, 2) == -1);
++    return 0;
++}
+diff --git a/tests/check_account_save_order.py b/tests/check_account_save_order.py
+new file mode 100644
+index 0000000..3b6d928
+--- /dev/null
++++ b/tests/check_account_save_order.py
+@@ -0,0 +1,17 @@
++"""Static guards for iOS-only persistence and UI paths; not a Keychain test."""
++from pathlib import Path
++src = Path("Natives")
++base = (src / "authenticator/BaseAuthenticator.m").read_text()
++bulk = base.split("+ (NSInteger)deduplicateAccountsDirectory {")[1].split("+ (id)loadSavedName:")[0]
++assert 0 < bulk.index("saveJSONToFile(keepData") < bulk.index("if (saveError)") < bulk.index("removeItemAtPath:nodes")
++assert "[removedIds containsObject:selected]" in bulk
++save = base.split("- (BOOL)saveChanges {")[1]
++assert 0 < save.index("error = saveJSONToFile(") < save.index("if (error != nil)") < save.index("removeItemAtPath:dupPath")
++msa = (src / "authenticator/MicrosoftAuthenticator.m").read_text()
++store = msa.split("- (BOOL)setAccessToken:")[1].split("- (NSDictionary *)tokenData")[0]
++assert "SecItemDelete(" not in store and store.index("SecItemUpdate(") < store.index("SecItemAdd(")
++refresh = msa.split("- (void)refreshTokenWithCallback:")[1].split("- (BOOL)saveChanges")[0]
++assert "!refreshToken.length || !accessToken.length" in refresh and "again.\", NO)" in refresh
++nav = (src / "LauncherNavigationController.m").read_text()
++assert "if (!success || !message.length) [self setInteractionEnabled:YES forDownloading:NO];" in nav
++print("PASS: native account save-order and terminal-callback source guards")
+diff --git a/tests/test_launcher_bootstrap.sh b/tests/test_launcher_bootstrap.sh
+new file mode 100644
+index 0000000..18a8fd2
+--- /dev/null
++++ b/tests/test_launcher_bootstrap.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++# Run in the patched Air source tree with a Java 8+ JDK, no device required.
++set -euo pipefail
++root=$PWD
++t=$(mktemp -d)
++trap 'rm -rf "$t"' EXIT
++base=$root/JavaApp/src/launcher
++gson=$root/JavaApp/libs/others/gson-2.13.1.jar
++mkdir -p "$t/classes" "$t/game"
++# Tools imports UIKit for legacy integration. The pure Java tested paths don't
++# call it; avoid starting any iOS renderer or loading native account JNI.
++printf 'package net.kdt.pojavlaunch.uikit; public final class UIKit {}\n' > "$t/UIKit.java"
++javac -source 8 -target 8 -cp "$gson" -d "$t/classes" "$t/UIKit.java" \
++    "$base"/android/util/*.java "$base"/net/kdt/pojavlaunch/value/*.java \
++    "$base"/net/kdt/pojavlaunch/{Tools,AirSignedJna,PojavClassLoader,JMinecraftVersionList}.java \
++    "$base"/net/kdt/pojavlaunch/utils/{JSONUtils,MCOptionUtils}.java \
++    tests/AirLauncherBootstrapTest.java
++(cd "$t/game"; java -cp "$t/classes:$gson" net.kdt.pojavlaunch.AirLauncherBootstrapTest)
++cc -std=gnu99 -Wall -Wextra -Werror -I Natives tests/air_custom_jvm_flags.c -o "$t/flags"
++(cd "$t"; ./flags)
++echo "PASS: native custom JVM parser and agent-path regression"

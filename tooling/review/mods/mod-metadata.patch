@@ -1,0 +1,84 @@
+diff --git a/Natives/AirLocalModMetadata.h b/Natives/AirLocalModMetadata.h
+new file mode 100644
+index 00000000..8ad1db4c
+--- /dev/null
++++ b/Natives/AirLocalModMetadata.h
+@@ -0,0 +1,17 @@
++#pragma once
++#import <Foundation/Foundation.h>
++
++static inline NSString *airLocalModString(id value) {
++    return [value isKindOfClass:NSString.class] && [value length] ? value : nil;
++}
++
++// Fabric Person is either a string or an object with a name and optional contact.
++static inline NSString *airLocalModAuthors(id value) {
++    if (![value isKindOfClass:NSArray.class]) return nil;
++    NSMutableArray *names=[NSMutableArray array];
++    for (id author in value) {
++        NSString *name=airLocalModString([author isKindOfClass:NSDictionary.class] ? author[@"name"] : author);
++        if (name) [names addObject:name];
++    }
++    return names.count ? [names componentsJoinedByString:@", "] : nil;
++}
+diff --git a/Natives/ModService.m b/Natives/ModService.m
+index cb03ebb5..a7c959de 100644
+--- a/Natives/ModService.m
++++ b/Natives/ModService.m
+@@ -9,6 +9,7 @@
+ //
+ 
+ #import "ModService.h"
++#import "AirLocalModMetadata.h"
+ #import <CommonCrypto/CommonCrypto.h>
+ #import <UIKit/UIKit.h>
+ #import "PLProfiles.h"
+@@ -366,6 +367,10 @@
+             if ([fileName.lowercaseString hasSuffix:@".jar"] || [fileName.lowercaseString hasSuffix:@".jar.disabled"]) {
+                 NSString *fullPath = [modsFolder stringByAppendingPathComponent:fileName];
+ 
++                // Do not show directories or links into another profile as local JARs.
++                NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:fullPath error:nil];
++                if (![attrs.fileType isEqual:NSFileTypeRegular]) continue;
++
+                 // 检查缓存
+                 if (![self needsRescanForPath:fullPath]) {
+                     ModItem *cached = [self cachedModForPath:fullPath];
+@@ -410,11 +415,11 @@
+                 NSDictionary *json = [NSJSONSerialization JSONObjectWithData:fabricData options:0 error:nil];
+                 if ([json isKindOfClass:[NSDictionary class]]) {
+                     mod.isFabric = YES;
+-                    mod.onlineID = json[@"id"];
+-                    mod.version = json[@"version"];
+-                    mod.displayName = json[@"name"];
+-                    mod.modDescription = json[@"description"];
+-                    mod.author = [json[@"authors"] componentsJoinedByString:@", "];
++                    mod.onlineID = airLocalModString(json[@"id"]);
++                    mod.version = airLocalModString(json[@"version"]);
++                    mod.displayName = airLocalModString(json[@"name"]) ?: mod.displayName;
++                    mod.modDescription = airLocalModString(json[@"description"]);
++                    mod.author = airLocalModAuthors(json[@"authors"]);
+ 
+                     NSDictionary *deps = json[@"depends"];
+                     if ([deps isKindOfClass:[NSDictionary class]] && [deps[@"minecraft"] isKindOfClass:[NSString class]]) {
+diff --git a/tests/air_local_mod_metadata.m b/tests/air_local_mod_metadata.m
+new file mode 100644
+index 00000000..3fa5dca3
+--- /dev/null
++++ b/tests/air_local_mod_metadata.m
+@@ -0,0 +1,15 @@
++#import "AirLocalModMetadata.h"
++#include <assert.h>
++
++int main(void) {
++    @autoreleasepool {
++        assert(!airLocalModString(NSNull.null));
++        assert(!airLocalModString(@42));
++        assert(!airLocalModString(@""));
++        assert([airLocalModString(@"Valid") isEqual:@"Valid"]);
++        assert(!airLocalModAuthors(NSNull.null));
++        assert(!airLocalModAuthors(@[NSNull.null, @{@"contact": @"ignored"}]));
++        assert([airLocalModAuthors((@[@"one", @{@"name": @"two", @"contact": @{}}, NSNull.null,
++                                      @{@"name": @1}])) isEqual:@"one, two"]);
++    }
++}

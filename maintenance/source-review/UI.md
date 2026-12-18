@@ -1,0 +1,14 @@
+# Launcher UI review — checkpoint, not complete
+
+Baseline: Air 76baae8bb3bd2bef1cd8a92428bfadd0ecfd0fca with the exact v9 recipe e3eacbe16e9ea5d59c500fdceb0bc9cb20acded3 applied. UI changes are separate from v9.
+
+## Confirmed and patched
+- Per-instance renderer settings changed the global defaults; graphics API editing also rewrote the *different*, currently selected profile. The right-panel launch callback recopied those overrides into global settings. Renderer cards displayed the globally stored value instead of their own profile. Patch writes to only the existing named profile, makes negative picker indices harmless, removes launch-time renderer/graphics default writes, and labels each card using its own override or actual global fallback. The Java launcher already resolves both settings from the launch profile.
+- Saving one setting in the full profile editor wrote every other displayed value, pinning inherited defaults even when the user did not touch those fields. Each edit now saves just its intended field.
+- Imported packs stored a mutable profile display name; after a rename, the installed Mods menu stopped showing per-mod updates. If someone reused the old name, the import screen could select the wrong profile. Import success also passed a preview record with UUID but no profile name. The patch looks up the unique installed record by UUID before opening it, and resolves a unique modpack profile from the registered instance's exact private directory. Unowned, ambiguous, or duplicate records are not selected. No saves, mod files, or persisted names are changed by reconciliation.
+
+## Evidence
+- Patch application and a source integration contract passed on the exact staged tree. Contract checks both profile editors, Java lookup, card labels, normal Mods updates and import navigation. These are source checks, not UIKit interactions.
+- Added macOS Foundation test fixture covering old/new labels, name reuse, shared directories and invalid paths. Not run in Linux; run with the upcoming app build.
+- Audited candidate format placeholders and conflicting duplicate translation keys across 54 localization files. Three placeholder differences have no found call site in the current native app, and 21 conflicts resolved to retired AI strings; no active crash established, so no translations altered.
+- Read targeted methods in VersionManagerViewController, LauncherRightPanelViewController, LauncherCardLayoutViewController, LauncherProfileEditorViewController, ProfileSettingsViewController, PLProfiles, ModsManagerViewController, ModpackImportViewController, ModpackImportService, and LauncherLanguageViewController. This isn't full-file review. Still to review: remaining UIKit menus/alerts, settings screens, account and instance presentation, layout/rotation outside the game, SwiftUI tab accessibility, localization fallbacks and active formatting call sites.

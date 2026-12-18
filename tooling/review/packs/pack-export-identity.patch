@@ -1,0 +1,148 @@
+diff --git a/Natives/AirPackExportIdentity.h b/Natives/AirPackExportIdentity.h
+new file mode 100644
+index 0000000..db7f66d
+--- /dev/null
++++ b/Natives/AirPackExportIdentity.h
+@@ -0,0 +1,51 @@
++#pragma once
++#import "AirPackRequirements.h"
++
++// Export dependency versions from the descriptor that is actually launched, not the
++// application-generated profile id (which can end in an instance suffix).
++static inline NSDictionary *AirPackExportIdentity(id metadata, NSString *selected) {
++    if (![metadata isKindOfClass:NSDictionary.class] || ![metadata[@"id"] isEqual:selected] ||
++        !AirPackVersionToken(selected)) return nil;
++    id main = metadata[@"mainClass"];
++    id mc = metadata[@"inheritsFrom"];
++    if (!mc) {
++        if ([@[@"net.minecraft.client.main.Main", @"net.minecraft.client.Minecraft", @"com.mojang.minecraft.MinecraftApplet"]
++             containsObject:main ?: NSNull.null]) return @{@"minecraft":selected};
++        return nil;
++    }
++    if (![main isKindOfClass:NSString.class] || ![main length] ||
++        [main isEqual:@"net.minecraft.client.main.Main"] || [main isEqual:@"net.angelaura.installer.MissingLoader"]) return nil;
++    id libraries = metadata[@"libraries"];
++    if (!AirPackVersionToken(mc) || ![libraries isKindOfClass:NSArray.class]) return nil;
++    NSDictionary *resolved = nil;
++    for (id lib in libraries) {
++        id raw = [lib isKindOfClass:NSDictionary.class] ? lib[@"name"] : nil;
++        if (![raw isKindOfClass:NSString.class]) continue;
++        NSString *coord = [[raw componentsSeparatedByString:@"@"] firstObject];
++        NSArray *items = [coord componentsSeparatedByString:@":"];
++        if (items.count < 3) continue;
++        NSString *artifact = [NSString stringWithFormat:@"%@:%@", items[0], items[1]];
++        NSString *type = nil, *release = items[2];
++        if ([artifact isEqual:@"net.fabricmc:fabric-loader"] &&
++            [main isKindOfClass:NSString.class] && AirKnotClientMatches("Fabric", [main UTF8String])) {
++            type = @"fabric";
++        } else if ([artifact isEqual:@"org.quiltmc:quilt-loader"] &&
++            [main isKindOfClass:NSString.class] && AirKnotClientMatches("Quilt", [main UTF8String])) {
++            type = @"quilt";
++        } else if ([artifact isEqual:@"net.minecraftforge:forge"]) {
++            NSString *prefix = [mc stringByAppendingString:@"-"];
++            if (![release hasPrefix:prefix]) return nil;
++            type = @"forge";
++            release = [release substringFromIndex:prefix.length];
++        } else if ([artifact isEqual:@"net.neoforged:neoforge"] ||
++                   ([artifact isEqual:@"net.neoforged:forge"] && [mc isEqual:@"1.20.1"])) {
++            type = @"neoforge";
++        }
++        if (!type) continue;
++        if (!AirPackVersionToken(release)) return nil;
++        NSDictionary *candidate = @{@"minecraft":mc, @"loader":type, @"loaderVersion":release};
++        if (resolved && ![resolved isEqual:candidate]) return nil;
++        resolved = candidate;
++    }
++    return resolved;
++}
+diff --git a/Natives/ModpackExportService.m b/Natives/ModpackExportService.m
+index 9f8b8eb..b340699 100644
+--- a/Natives/ModpackExportService.m
++++ b/Natives/ModpackExportService.m
+@@ -1,10 +1,18 @@
+ #import "utils.h"
+ #import "ModpackExportService.h"
++#import "AirPackExportIdentity.h"
+ #import "PLProfiles.h"
+ #import "ModService.h"
+ #import "external/UnzipKit/UZKArchive.h"
+ #import <CommonCrypto/CommonCrypto.h>
+ 
++static NSDictionary *airInstalledPackExportIdentity(id selected) {
++    const char *root = getenv("POJAV_GAME_DIR");
++    if (!root || !*root || !AirPackVersionToken(selected)) return nil;
++    NSString *path = [NSString stringWithFormat:@"%1$s/versions/%2$@/%2$@.json", root, selected];
++    return AirPackExportIdentity(parseJSONFromFile(path), selected);
++}
++
+ @interface ModpackExportService ()
+ /// 解析 profile gameDir 为绝对路径（复用 ModService 的逻辑）
+ - (nullable NSString *)resolveAbsoluteGameDirForProfile:(NSString *)profileName;
+@@ -169,7 +177,7 @@
+     }
+ 
+     // 2. 解析 loader 和 mc 版本
+-    NSDictionary *versionInfo = [ModpackExportService parseVersionId:lastVersionId];
++    NSDictionary *versionInfo = airInstalledPackExportIdentity(lastVersionId);
+     NSString *mcVersion = versionInfo[@"minecraft"] ?: @"";
+     NSString *loader = versionInfo[@"loader"] ?: @"";
+     NSString *loaderVersion = versionInfo[@"loaderVersion"] ?: @"";
+@@ -177,10 +185,12 @@
+     NSLog(@"[ModpackExport] Profile=%@, mcVersion=%@, loader=%@ %@, gameDir=%@",
+           profileName, mcVersion, loader, loaderVersion, gameDirAbsolute);
+ 
+-    if (mcVersion.length == 0) {
++    BOOL needsVersion = format == ModpackExportFormatModrinth || format == ModpackExportFormatCurseForge ||
++                        format == ModpackExportFormatMMC;
++    if (needsVersion && mcVersion.length == 0) {
+         if (error) {
+             *error = [NSError errorWithDomain:@"ModpackExportService" code:2
+-                                     userInfo:@{NSLocalizedDescriptionKey: localize(@"i18n_str_472", nil)}];
++                                     userInfo:@{NSLocalizedDescriptionKey: @"Air could not verify the installed Minecraft and loader versions. Install or select a supported version, or export a data-only ZIP."}];
+         }
+         return NO;
+     }
+@@ -926,7 +936,11 @@
+ }
+ 
+ + (NSDictionary *)parseVersionId:(NSString *)versionId {
+-    if (versionId.length == 0) return @{};
++    if (![versionId isKindOfClass:NSString.class] || versionId.length == 0) return @{};
++    NSDictionary *installed = airInstalledPackExportIdentity(versionId);
++    if (installed) return installed;
++    // Legacy callers use this for display/search while a version is not yet resolved.
++    // The export entry point above never uses this heuristic to write requirements.
+ 
+     // fabric-loader-<loaderVer>-<mcVer>
+     if ([versionId hasPrefix:@"fabric-loader-"]) {
+diff --git a/tests/air_pack_export_identity.m b/tests/air_pack_export_identity.m
+new file mode 100644
+index 0000000..f42d116
+--- /dev/null
++++ b/tests/air_pack_export_identity.m
+@@ -0,0 +1,25 @@
++#import "AirPackExportIdentity.h"
++#include <stdio.h>
++#define CHECK(...) do { if (!(__VA_ARGS__)) { fprintf(stderr, "FAILED %d\n", __LINE__); return 1; } } while (0)
++int main(void) {
++    @autoreleasepool {
++        NSString *idWithSuffix = @"fabric-loader-0.19.5-26.3-C31834AB";
++        NSMutableDictionary *meta = [@{@"id":idWithSuffix, @"inheritsFrom":@"26.3", @"mainClass":@"net.fabricmc.loader.impl.launch.knot.KnotClient",
++             @"libraries":@[@{@"name":@"net.fabricmc:fabric-loader:0.19.5"}]} mutableCopy];
++        CHECK([AirPackExportIdentity(meta,idWithSuffix) isEqual:@{@"minecraft":@"26.3",@"loader":@"fabric",@"loaderVersion":@"0.19.5"}]);
++        CHECK(!AirPackExportIdentity(meta,@"26.3"));
++        meta[@"mainClass"] = @"net.minecraft.client.main.Main";
++        CHECK(!AirPackExportIdentity(meta,idWithSuffix));
++        meta[@"mainClass"] = @"cpw.mods.bootstraplauncher.BootstrapLauncher";
++        meta[@"id"] = @"1.20.1-forge-47.4.0-ABC12345"; meta[@"inheritsFrom"] = @"1.20.1";
++        meta[@"libraries"] = @[@{@"name":@"net.minecraftforge:forge:1.20.1-47.4.0:universal"}];
++        CHECK([AirPackExportIdentity(meta,meta[@"id"])[@"loaderVersion"] isEqual:@"47.4.0"]);
++        meta[@"id"] = @"1.21.1-neoforge-21.1.1-CCABCDEF";meta[@"inheritsFrom"] = @"1.21.1";
++        meta[@"libraries"] = @[@{@"name":@"net.neoforged:neoforge:21.1.1:universal"},@{@"name":@"net.neoforged:neoforge:21.1.1:client"}];
++        CHECK([AirPackExportIdentity(meta,meta[@"id"])[@"loaderVersion"] isEqual:@"21.1.1"]);
++        meta[@"libraries"] = @[@{@"name":@"net.neoforged:neoforge:21.1.2"},@{@"name":@"net.neoforged:neoforge:21.1.1"}];
++        CHECK(!AirPackExportIdentity(meta,meta[@"id"]));
++        CHECK([AirPackExportIdentity(@{@"id":@"26.3",@"mainClass":@"net.minecraft.client.main.Main"},@"26.3")[@"minecraft"] isEqual:@"26.3"]);
++        puts("PASS export version identity");
++    }
++}

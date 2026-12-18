@@ -1,0 +1,21 @@
+--- a/Natives/ctxbridges/virgl_server.m
++++ b/Natives/ctxbridges/virgl_server.m
+@@ -28,6 +28,7 @@
+ 
+ #import <Foundation/Foundation.h>
+ #include <stdio.h>
++#include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+@@ -46,7 +47,9 @@
+ typedef void *EGLSurface;
+ typedef void *EGLContext;
+ typedef intptr_t EGLNativeDisplayType;
+-typedef intptr_t EGLint;
++// EGL 1.5 uses signed 32-bit EGLint for attribute arrays and out parameters
++// even on arm64. EGLAttrib is pointer-sized, but not used by these APIs.
++typedef int32_t EGLint;
+ 
+ static EGLDisplay (*ame_vs_eglGetDisplay)(EGLNativeDisplayType);   // ★ [SHADER-GLSLANG] build-unblock: EGL 的 eglGetDisplay 返回 EGLDisplay(void*), 原 typedef 误写 EGLBoolean 导致 native 编译 -Wint-conversion 报错(挡全仓出包)
+ static EGLBoolean (*ame_vs_eglInitialize)(EGLDisplay, EGLint *, EGLint *);

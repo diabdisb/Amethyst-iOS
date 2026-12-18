@@ -1,0 +1,1282 @@
+diff --git a/Natives/SceneDelegate.m b/Natives/SceneDelegate.m
+index 9a18558..5558265 100644
+--- a/Natives/SceneDelegate.m
++++ b/Natives/SceneDelegate.m
+@@ -227,14 +227,24 @@ extern UIWindow *mainWindow;
+     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"UIThemeChanged" object:nil];
+ }
+ 
++static UIWindowScene *AirControlOwnerScene(UIView *surface) {
++    // AirPlay moves the image view to a noninteractive external scene. The
++    // phone's game controller still owns focus and its background gate.
++    SurfaceViewController *game = [SurfaceViewController currentInstance];
++    if (surface && game.surfaceView == surface && game.viewIfLoaded.window)
++        return game.viewIfLoaded.window.windowScene;
++    return surface.window.windowScene;
++}
++
+ // A control-center interruption can resign without backgrounding. A full
+ // app switch delivers both; send one loss and one gain per owned transition.
+ - (void)airSuspendGameInScene:(UIScene *)scene {
+     UIView *game = [SurfaceViewController surface];
+-    if (self.airHeldSwap || !game || game.window.windowScene != scene) return;
++    if (self.airHeldSwap || !game || AirControlOwnerScene(game) != scene) return;
+     self.airInactiveSurface = game;
+     self.airHeldSwap = YES;
+     AirGameSceneSetInactive(true);
++    [[SurfaceViewController currentInstance] airResetInactiveInput];
+     AirBridgeSceneFocus(false);
+     NSLog(@"[AirResume] game scene inactive; bridged swaps gated");
+ }
+@@ -242,7 +252,7 @@ extern UIWindow *mainWindow;
+ - (void)sceneDidBecomeActive:(UIScene *)scene {
+     if (!self.airHeldSwap) return; // cold launch, unrelated scene or duplicate
+     UIView *game = [SurfaceViewController surface];
+-    BOOL same = game && game == self.airInactiveSurface && game.window.windowScene == scene;
++    BOOL same = game && game == self.airInactiveSurface && AirControlOwnerScene(game) == scene;
+     self.airHeldSwap = NO;
+     self.airInactiveSurface = nil;
+     AirGameSceneSetInactive(false); // release even on teardown/replaced surface
+diff --git a/Natives/SceneExternalDelegate.m b/Natives/SceneExternalDelegate.m
+index 553829c..7f1aa16 100644
+--- a/Natives/SceneExternalDelegate.m
++++ b/Natives/SceneExternalDelegate.m
+@@ -30,12 +30,12 @@ extern UIWindow *externalWindow;
+     // This occurs shortly after the scene enters the background, or when its session is discarded.
+     // Release any resources associated with this scene that can be re-created the next time the scene connects.
+     // The scene may re-connect later, as its session was not neccessarily discarded (see `application:didDiscardSceneSessions` instead).
+-    if (SurfaceViewController.isRunning && getPrefBool(@"video.fullscreen_airplay")) {
+-        SurfaceViewController *vc = [SurfaceViewController currentInstance];
+-        if (vc) {
+-            [vc switchToInternalDisplay];
+-        }
+-    }
++    if (externalWindow != self.window) return;
++    SurfaceViewController *game = [SurfaceViewController currentInstance];
++    if (game.surfaceView.superview && game.surfaceView.superview == self.window.rootViewController.viewIfLoaded)
++        [game switchToInternalDisplay];
++    externalWindow = nil;
++    self.window = nil;
+ }
+ 
+ 
+diff --git a/Natives/SurfaceViewController+ExternalDisplay.m b/Natives/SurfaceViewController+ExternalDisplay.m
+index d71c9ca..0769dd4 100644
+--- a/Natives/SurfaceViewController+ExternalDisplay.m
++++ b/Natives/SurfaceViewController+ExternalDisplay.m
+@@ -2,39 +2,55 @@
+ #import "SurfaceViewController.h"
+ #import "utils.h"
+ 
+-@implementation SurfaceViewController(ExternalDisplay)
++// Use a dedicated class so detach is idempotent and never removes a control
++// or overlay based on whatever happens to be the first subview.
++@interface AirExternalDisplayNote : UILabel
++@end
++@implementation AirExternalDisplayNote
++@end
+ 
+-- (void)switchToExternalDisplay {
+-    [self.surfaceView removeFromSuperview];
+-    [self.mousePointerView removeFromSuperview];
++@implementation SurfaceViewController(ExternalDisplay)
+ 
+-    UILabel *noteLabel = [[UILabel alloc] initWithFrame:self.view.frame];
+-    noteLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+-    noteLabel.numberOfLines = 0;
+-    noteLabel.textAlignment = NSTextAlignmentCenter;
+-    noteLabel.textColor = UIColor.whiteColor;
+-    noteLabel.text = localize(@"game.note.airplay", nil);
+-    [self.touchView addSubview:noteLabel]; 
++- (void)removeExternalDisplayNote {
++    for (UIView *view in self.touchView.subviews) {
++        if ([view isKindOfClass:AirExternalDisplayNote.class]) [view removeFromSuperview];
++    }
++}
+ 
++- (void)switchToExternalDisplay {
+     UIWindow *secondWindow = UIWindow.externalWindow;
++    if (!secondWindow || !self.surfaceView || self.surfaceView.window == secondWindow) return;
++    [self removeExternalDisplayNote];
++    AirExternalDisplayNote *note = [[AirExternalDisplayNote alloc] initWithFrame:self.touchView.bounds];
++    note.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
++    note.numberOfLines = 0;
++    note.textAlignment = NSTextAlignmentCenter;
++    note.textColor = UIColor.whiteColor;
++    note.text = localize(@"game.note.airplay", nil);
++    note.userInteractionEnabled = NO;
++    [self.touchView addSubview:note];
++
+     secondWindow.rootViewController = [[UIViewController alloc] init];
+-    [secondWindow.rootViewController.view addSubview:self.surfaceView]; 
++    // addSubview reparents directly; keep the phone's view if no target exists.
++    [secondWindow.rootViewController.view addSubview:self.surfaceView];
+     [secondWindow.rootViewController.view addSubview:self.mousePointerView];
+-
+     secondWindow.hidden = NO;
+     [self updateSavedResolution];
+ }
+ 
+ - (void)switchToInternalDisplay {
+-    [self.surfaceView removeFromSuperview];
+-    [self.mousePointerView removeFromSuperview];
++    [self removeExternalDisplayNote];
++    if (!self.surfaceView || self.surfaceView.superview == self.touchView) return;
+ 
+     UIWindow *secondWindow = UIWindow.externalWindow;
+-    secondWindow.hidden = YES;
+-
+-    [self.touchView.subviews[0] removeFromSuperview];
+-    [self.touchView addSubview:self.surfaceView]; 
++    BOOL ownsExternal = self.surfaceView.superview &&
++                       self.surfaceView.superview == secondWindow.rootViewController.viewIfLoaded;
++    [self.touchView insertSubview:self.surfaceView atIndex:0];
+     [self.touchView addSubview:self.mousePointerView];
++    if (ownsExternal) {
++        secondWindow.hidden = YES;
++        secondWindow.rootViewController = nil;
++    }
+     [self updateSavedResolution];
+ }
+ 
+diff --git a/Natives/SurfaceViewController+Navigation.m b/Natives/SurfaceViewController+Navigation.m
+index d86e7eb..5cdfe08 100644
+--- a/Natives/SurfaceViewController+Navigation.m
++++ b/Natives/SurfaceViewController+Navigation.m
+@@ -283,9 +283,13 @@ static const void *kMenuDimViewKey = &kMenuDimViewKey;
+ /// FCL 风格：打开/关闭游戏内键盘（对应 FCL open_quick_input / ZL2 input_method）
+ - (void)actionToggleKeyboard {
+     if (self.inputTextField.isFirstResponder) {
++        // A deliberate menu/gesture/binding dismissal is not an SDL focus loss.
++        self.inputTextField.preventUnexpectedResign = NO;
+         [self.inputTextField resignFirstResponder];
++        self.inputTextField.preventUnexpectedResign = YES;
+         self.inputTextField.alpha = 1.0f;
+     } else {
++        self.inputTextField.preventUnexpectedResign = YES;
+         [self.inputTextField becomeFirstResponder];
+         self.inputTextField.text = @" ";
+     }
+diff --git a/Natives/SurfaceViewController.h b/Natives/SurfaceViewController.h
+index 972c7b9..760d220 100644
+--- a/Natives/SurfaceViewController.h
++++ b/Natives/SurfaceViewController.h
+@@ -24,6 +24,8 @@ CGPoint lastVirtualMousePoint;
+ - (instancetype)initWithMetadata:(NSDictionary *)metadata;
+ - (void)sendTouchPoint:(CGPoint)location withEvent:(int)event;
+ - (void)updateSavedResolution;
++- (void)airResetInactiveInput;
++- (void)airDetachGameInput;
+ - (void)updateGrabState;
+ 
+ + (GameSurfaceView *)surface;
+@@ -59,6 +61,7 @@ CGPoint lastVirtualMousePoint;
+ @interface SurfaceViewController(Navigation)<UIGestureRecognizerDelegate, UITableViewDataSource, UITableViewDelegate>
+ 
+ - (void)actionOpenNavigationMenu;
++- (void)actionToggleKeyboard;
+ - (void)didSelectMenuItem:(int)item;
+ - (void)viewWillTransitionToSize_Navigation:(CGRect)frame;
+ // FCL 风格游戏内菜单动作
+diff --git a/Natives/SurfaceViewController.m b/Natives/SurfaceViewController.m
+index 391f34b..98b2a00 100644
+--- a/Natives/SurfaceViewController.m
++++ b/Natives/SurfaceViewController.m
+@@ -8,6 +8,7 @@
+ #import "customcontrols/CustomControlsUtils.h"
+ 
+ #import "input/ControllerInput.h"
++#import "customcontrols/ControlJoystick.h"
+ #import "input/GyroInput.h"
+ #import "input/KeyboardInput.h"
+ 
+@@ -173,7 +174,12 @@ extern void *CallbackBridge_sdlWindowPtr(void);
+ // 传递 block，但 block 的 invoke 方法签名 -(void)invoke 与 CADisplayLink 期望的
+ // -(void)selector:(CADisplayLink*)link 签名不匹配，导致回调不触发。
+ // 此类提供正确签名的 displayLinkTick: 方法，确保 CADisplayLink 回调正确触发。
++@interface SurfaceViewController (AirTouchPoll)
++- (void)pollTouchController;
++@end
++
+ @interface PLDisplayLinkTarget : NSObject
++@property(nonatomic, weak) SurfaceViewController *owner;
+ @property(nonatomic, assign) BOOL isVulkanMode;  // 配置预期 Vulkan 路径（仅诊断日志用，实际决策由 pojavIsActualVulkanPath() 运行时判定）
+ @property(nonatomic, assign) NSUInteger tickCount;  // 诊断用：累计 tick 次数
+ @end
+@@ -191,6 +197,8 @@ extern void *CallbackBridge_sdlWindowPtr(void);
+ 
+ // Display-link ticks drive input, not game-frame telemetry.
+ - (void)displayLinkTick:(CADisplayLink *)link {
++    if (!self.owner.viewIfLoaded.window) return;
++    [self.owner pollTouchController];
+     [GyroInput tick];
+     [ControllerInput tick];
+     _tickCount++;
+@@ -309,6 +317,7 @@ static GameSurfaceView* pojavWindow;
+ 
+ @property(nonatomic, strong) TouchSender *touchSender;
+ @property(nonatomic) long long touchControllerTransportHandle;
++@property(nonatomic) BOOL airInputDetached;
+ 
+ // TouchController Text Input Support
+ @property(nonatomic, strong) UITextField *touchControllerTextField;
+@@ -368,29 +377,17 @@ static UIView *findSDL_uikitview(UIView *root);
+ #pragma mark - TouchController Static Library Support
+ 
+ // å¯å¨ TouchController æ¶æ¯æ¥æ¶å¾ªç¯
+-- (void)startTouchControllerMessageLoop {
+-    __weak typeof(self) weakSelf = self;
+-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+-        while (weakSelf.touchControllerTransportHandle >= 0 && ![weakSelf isViewDismissed]) {
+-            @autoreleasepool {
+-                NSMutableData *buffer = [NSMutableData dataWithLength:256];
+-                int result = [TouchControllerBridge receiveFromTransport:weakSelf.touchControllerTransportHandle buffer:buffer];
+-
+-                if (result > 0) {
+-                    [buffer setLength:result];
+-                    [weakSelf processTouchControllerMessage:buffer];
+-                }
+-
+-                // ä¼ç  16ms
+-                usleep(16000);
+-            }
+-        }
+-    });
+-}
+-
+-// æ£æ¥è§å¾æ¯å¦å·²å³é­
+-- (BOOL)isViewDismissed {
+-    return !self.view.window || self.isBeingDismissed;
++// The C transport pops without blocking. Poll only while this game is attached;
++// Be bounded with a burst of messages. UIKit and C handle teardown stay on main.
++- (void)pollTouchController {
++    if (self.airInputDetached || self.touchControllerTransportHandle < 0 || !self.viewIfLoaded.window ||
++        self.isBeingDismissed || AirGameSceneInactive()) return;
++    NSMutableData *buffer = [NSMutableData dataWithCapacity:256];
++    for (int i = 0; i < 4; i++) {
++        int length = [TouchControllerBridge receiveFromTransport:self.touchControllerTransportHandle buffer:buffer];
++        if (length <= 0) break;
++        [self processTouchControllerMessage:buffer];
++    }
+ }
+ 
+ // ç¼ç  ProxyMessage: AddPointerMessage (type=1, index=int32, x=float, y=float)
+@@ -761,7 +758,7 @@ static UIView *findSDL_uikitview(UIView *root);
+                 
+                 // ä½¿ç¨ dispatch_async ç¡®ä¿å¨ä¸»çº¿ç¨ä¸­è°ç¨
+                 dispatch_async(dispatch_get_main_queue(), ^{
+-                    if (self.view && !self.isBeingDismissed) {
++                    if (!self.airInputDetached && self.viewIfLoaded.window && !self.isBeingDismissed) {
+                         [self triggerVibrationWithKind:kind];
+                     }
+                 });
+@@ -791,7 +788,7 @@ static UIView *findSDL_uikitview(UIView *root);
+         case PROXY_MESSAGE_TYPE_INITIALIZE: {
+             NSLog(@"[TouchController] Received InitializeMessage, sending capabilities");
+             dispatch_async(dispatch_get_main_queue(), ^{
+-                if (self.view && !self.isBeingDismissed) {
++                if (!self.airInputDetached && self.viewIfLoaded.window && !self.isBeingDismissed) {
+                     [self sendCapabilities];
+                 }
+             });
+@@ -804,11 +801,11 @@ static UIView *findSDL_uikitview(UIView *root);
+                 BOOL show = (showByte != 0);
+                 NSLog(@"[TouchController] Received KeyboardShow: show=%d", show);
+                 dispatch_async(dispatch_get_main_queue(), ^{
+-                    if (self.view && !self.isBeingDismissed) {
++                    if (!self.airInputDetached && self.viewIfLoaded.window && !self.isBeingDismissed) {
+                         if (show) {
+-                            [self.touchControllerTextField becomeFirstResponder];
++                            [self showTouchControllerTextInput];
+                         } else {
+-                            [self.touchControllerTextField resignFirstResponder];
++                            [self hideTouchControllerTextInput];
+                         }
+                     }
+                 });
+@@ -1035,6 +1032,7 @@ static UIView *findSDL_uikitview(UIView *root);
+           currentRenderer, envRenderer, graphicsApi, isVulkanRenderer, configuredVulkanExpected);
+ 
+     PLDisplayLinkTarget *linkTarget = [[PLDisplayLinkTarget alloc] initWithVulkanMode:configuredVulkanExpected];
++    linkTarget.owner = self;
+     CADisplayLink *displayLink = [CADisplayLink displayLinkWithTarget:linkTarget
+                                                             selector:@selector(displayLinkTick:)];
+     if (@available(iOS 15.0, tvOS 15.0, *)) {
+@@ -1050,11 +1048,12 @@ static UIView *findSDL_uikitview(UIView *root);
+     // 低频采样定时器：每 1 秒读取一次 native FPS 计数器和内存占用
+     // 参照 FCL/ZL2 的 1Hz 采样策略（FCL_GameMenu.java Thread.sleep(1000)）
+     // pojavGetAndResetFps() 读取并重置计数器，1 秒间隔直接返回 FPS 值
+-    self.statsTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+-                                                      target:self
+-                                                    selector:@selector(updateGameStats)
+-                                                    userInfo:nil
+-                                                     repeats:YES];
++    __weak typeof(self) weakInputOwner = self;
++    self.statsTimer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
++        SurfaceViewController *owner = weakInputOwner;
++        if (owner) [owner updateGameStats];
++        else [timer invalidate];
++    }];
+     [[NSRunLoop currentRunLoop] addTimer:self.statsTimer forMode:NSRunLoopCommonModes];
+ 
+     CGFloat screenScale = UIScreen.mainScreen.scale;
+@@ -1160,7 +1159,7 @@ static UIView *findSDL_uikitview(UIView *root);
+     // 关键修复（UI 累积异常）：将块观察者存为属性，dealloc 中移除。
+     // 之前返回值未存储，导致每次新建 SurfaceViewController 都泄漏一个观察者 + 强引用 self。
+     self.mousePointerUpdatedCallback = [[NSNotificationCenter defaultCenter] addObserverForName:@"MousePointerUpdated" object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification * _Nonnull note) {
+-        [self reloadMousePointerImage];
++        [weakInputOwner reloadMousePointerImage];
+     }];
+ 
+     self.inputTextField = [[TrackedTextField alloc] initWithFrame:CGRectMake(0, -32.0, self.view.frame.size.width, 30.0)];
+@@ -1179,21 +1178,23 @@ static UIView *findSDL_uikitview(UIView *root);
+ 
+     [KeyboardInput initKeycodeTable];
+     self.mouseConnectCallback = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
++        SurfaceViewController *owner = weakInputOwner;
++        if (!owner || owner.airInputDetached) return;
+         GCMouse* mouse = note.object;
+-        [self registerMouseCallbacks:mouse];
++        [owner registerMouseCallbacks:mouse];
+         // ★ [BT-MOUSE-DIAG] 连接原始取证。
+-        [self btRawLogGCMouse:@"connect" mouse:mouse];
+-        self.mousePointerView.hidden = isGrabbing || !virtualMouseEnabled;
+-        [self setNeedsUpdateOfPrefersPointerLocked];
++        [owner btRawLogGCMouse:@"connect" mouse:mouse];
++        owner.mousePointerView.hidden = isGrabbing || !virtualMouseEnabled;
++        [owner setNeedsUpdateOfPrefersPointerLocked];
+     }];
+     self.mouseDisconnectCallback = [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
++        SurfaceViewController *owner = weakInputOwner;
++        if (!owner || owner.airInputDetached) return;
+         GCMouse* mouse = note.object;
+-        mouse.mouseInput.mouseMovedHandler = nil;
+-        // ★ [BT-MOUSE-DIAG] 断开原始取证。
+-        [self btRawLogGCMouse:@"disconnect" mouse:mouse];
+-        [mouse.mouseInput.auxiliaryButtons makeObjectsPerformSelector:@selector(setPressedChangedHandler:) withObject:nil];
+-        [self setNeedsUpdateOfPrefersPointerLocked];
+-        if (getPrefBool(@"controll.hardware_hide")) { self.ctrlView.hidden = NO; }
++        [owner unregisterMouseCallbacks:mouse];
++        [owner btRawLogGCMouse:@"disconnect" mouse:mouse];
++        [owner setNeedsUpdateOfPrefersPointerLocked];
++        if (!GCMouse.mice.count && ![ControllerInput hasActiveController] && getPrefBool(@"control.hardware_hide")) { owner.ctrlView.hidden = NO; }
+     }];
+     // ★ [BT-MOUSE-DIAG] 初始摸底 + 平台前提提示：不仅 .current，遍历所有已连接鼠标。
+     [self btRawLogPlatformIfNeeded:@"viewDidLoad"];
+@@ -1202,21 +1203,27 @@ static UIView *findSDL_uikitview(UIView *root);
+     for (GCMouse *m in GCMouse.mice) { if (m != GCMouse.current) { [self registerMouseCallbacks:m]; } }
+ 
+     self.controllerConnectCallback = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
++        SurfaceViewController *owner = weakInputOwner;
++        if (!owner || owner.airInputDetached) return;
+         GCController* controller = note.object;
+-        [ControllerInput initKeycodeTable];
+         [ControllerInput registerControllerCallbacks:controller];
+-        self.mousePointerView.hidden = isGrabbing;
++        if (![ControllerInput hasActiveController]) return;
++        owner.mousePointerView.hidden = isGrabbing;
+         virtualMouseEnabled = YES;
+-        if (getPrefBool(@"control.hardware_hide")) { self.ctrlView.hidden = YES; }
++        if (getPrefBool(@"control.hardware_hide")) { owner.ctrlView.hidden = YES; }
+     }];
+     self.controllerDisconnectCallback = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
++        SurfaceViewController *owner = weakInputOwner;
++        if (!owner || owner.airInputDetached) return;
+         GCController* controller = note.object;
+         [ControllerInput unregisterControllerCallbacks:controller];
+-        if (getPrefBool(@"control.hardware_hide")) { self.ctrlView.hidden = NO; }
++        for (GCController *candidate in GCController.controllers) {
++            if (candidate != controller) [ControllerInput registerControllerCallbacks:candidate];
++        }
++        if (!GCMouse.mice.count && ![ControllerInput hasActiveController] && getPrefBool(@"control.hardware_hide")) { owner.ctrlView.hidden = NO; }
+     }];
+-    if (GCController.controllers.count == 1) {
+-        [ControllerInput initKeycodeTable];
+-        [ControllerInput registerControllerCallbacks:GCController.controllers.firstObject];
++    for (GCController *controller in GCController.controllers) {
++        [ControllerInput registerControllerCallbacks:controller];
+     }
+ 
+     [self.rootView addSubview:self.inputTextField];
+@@ -1225,11 +1232,12 @@ static UIView *findSDL_uikitview(UIView *root);
+     [self updatePreferenceChanges];
+     [self loadCustomControls];
+ 
+-    if (UIApplication.sharedApplication.connectedScenes.count > 1 && getPrefBool(@"video.fullscreen_airplay")) {
++    if (UIWindow.externalWindow && getPrefBool(@"video.fullscreen_airplay")) {
+         [self switchToExternalDisplay];
+     }
+     
+     self.touchSender = [[TouchSender alloc] init];
++    self.touchControllerTransportHandle = -1;
+ 
+     // åå§å TouchController éæåº Transport
+     if (getPrefBool(@"control.mod_touch_enable")) {
+@@ -1255,8 +1263,6 @@ static UIView *findSDL_uikitview(UIView *root);
+         [self setupTouchControllerTextInput];
+         NSLog(@"[TouchController] Text input support initialized");
+ 
+-        // å¯å¨æ¶æ¯æ¥æ¶å®æ¶å¨
+-        [self startTouchControllerMessageLoop];
+     }
+ 
+     // 阶段13：显示启动遮罩层（在 launchMinecraft 之前显示，首帧渲染后自动移除）
+@@ -1407,15 +1413,11 @@ static UIView *findSDL_uikitview(UIView *root);
+ }
+ 
+ - (void)updateSavedResolution {
+-    for (UIWindowScene *scene in UIApplication.sharedApplication.connectedScenes.allObjects) {
+-        self.screenScale = scene.screen.scale;
+-        if (scene.session.role != UIWindowSceneSessionRoleApplication) {
+-            break;
+-        }
+-    }
+-
++    UIWindow *renderWindow = self.surfaceView.window ?: self.viewIfLoaded.window ?: UIWindow.mainWindow;
++    CGFloat screenScale = renderWindow.screen.scale;
++    self.screenScale = screenScale > 0 ? screenScale : UIScreen.mainScreen.scale;
+     if (self.surfaceView.superview != nil) {
+-        self.surfaceView.frame = self.surfaceView.superview.frame;
++        self.surfaceView.frame = self.surfaceView.superview.bounds;
+     }
+ 
+     resolutionScale = getPrefFloat(@"video.resolution") / 100.0;
+@@ -2132,10 +2134,11 @@ static BOOL ame87_mcVersionRequiresTextureBuffer(NSString *mcVersionId) {
+     [self updateControlHiddenState:self.toggleHidden];
+ 
+     if (menuButton) {
++        __weak typeof(self) weakMenuOwner = self;
+         NSMutableArray *items = [NSMutableArray new];
+         for (int i = 0; i < self.menuArray.count; i++) {
+             UIAction *item = [UIAction actionWithTitle:localize(self.menuArray[i], nil) image:nil identifier:nil
+-                handler:^(id action) {[self didSelectMenuItem:i];}];
++                handler:^(id action) {[weakMenuOwner didSelectMenuItem:i];}];
+             [items addObject:item];
+         }
+         menuButton.menu = [UIMenu menuWithTitle:@"" image:nil identifier:nil
+@@ -2211,16 +2214,7 @@ static BOOL ame87_mcVersionRequiresTextureBuffer(NSString *mcVersionId) {
+     }
+ 
+     if (gestureRecognizer.state == UIGestureRecognizerStateBegan) {
+-        if (self.inputTextField.isFirstResponder) {
+-            self.inputTextField.preventUnexpectedResign = NO;
+-            [self.inputTextField resignFirstResponder];
+-            self.inputTextField.preventUnexpectedResign = YES;
+-            self.inputTextField.alpha = 1.0f;
+-        } else {
+-            self.inputTextField.preventUnexpectedResign = YES;
+-            [self.inputTextField becomeFirstResponder];
+-            self.inputTextField.text = @" ";
+-        }
++        [self actionToggleKeyboard];
+     }
+ }
+ 
+@@ -2285,6 +2279,15 @@ static BOOL ame87_mcVersionRequiresTextureBuffer(NSString *mcVersionId) {
+     [super pressesBegan:presses withEvent:event];
+ }
+ 
++- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
++    for (UIPress *press in presses) {
++        if (press.key != nil) [KeyboardInput sendKeyEvent:press.key down:NO];
++    }
++    UIView *sdlView = findSDL_uikitview(self.view);
++    if (sdlView) [sdlView pressesCancelled:presses withEvent:event];
++    [super pressesCancelled:presses withEvent:event];
++}
++
+ - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+     for (UIPress *press in presses) {
+         if (press.key != nil) {
+@@ -2452,6 +2455,7 @@ static btRawAXFunc btRawAXGet(void) {
+ }
+ 
+ - (void)registerMouseCallbacks:(GCMouse *)mouse {
++    __weak typeof(self) weakMouseOwner = self;
+     NSLog(@"Input: Got mouse %@", mouse);
+     mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
+         // Always forward mouse movement to the game.
+@@ -2459,36 +2463,41 @@ static btRawAXFunc btRawAXGet(void) {
+         // When pointer is NOT locked (menu, or Bluetooth mouse before lock activates),
+         // we still send the delta so the virtual mouse or cursor can move.
+         // ★ [BT-MOUSE-DIAG] 通道1 发送前取证。
+-        [self btRawLogSend:@"gcMouseMove" dx:deltaX dy:-deltaY btn:-1];
+-        [self sendTouchPoint:CGPointMake(deltaX, -deltaY) withEvent:ACTION_MOVE_MOTION];
++        if (!weakMouseOwner || AirGameSceneInactive()) return;
++        [weakMouseOwner btRawLogSend:@"gcMouseMove" dx:deltaX dy:-deltaY btn:-1];
++        [weakMouseOwner sendTouchPoint:CGPointMake(deltaX, -deltaY) withEvent:ACTION_MOVE_MOTION];
+     };
+ 
+     mouse.mouseInput.leftButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
+         // ★ [BT-MOUSE-DIAG] 通道1 发送前取证。
+-        [self btRawLogSend:(pressed ? @"gcMouseDown" : @"gcMouseUp") dx:0 dy:0 btn:GLFW_MOUSE_BUTTON_LEFT];
++        if (!weakMouseOwner || (pressed && AirGameSceneInactive())) return;
++        [weakMouseOwner btRawLogSend:(pressed ? @"gcMouseDown" : @"gcMouseUp") dx:0 dy:0 btn:GLFW_MOUSE_BUTTON_LEFT];
+         CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, pressed, 0);
+     };
+     mouse.mouseInput.middleButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
+         // ★ [BT-MOUSE-DIAG] 通道1 发送前取证。
+-        [self btRawLogSend:(pressed ? @"gcMouseDown" : @"gcMouseUp") dx:0 dy:0 btn:GLFW_MOUSE_BUTTON_MIDDLE];
++        if (!weakMouseOwner || (pressed && AirGameSceneInactive())) return;
++        [weakMouseOwner btRawLogSend:(pressed ? @"gcMouseDown" : @"gcMouseUp") dx:0 dy:0 btn:GLFW_MOUSE_BUTTON_MIDDLE];
+         CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_MIDDLE, pressed, 0);
+     };
+     mouse.mouseInput.rightButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
+         // ★ [BT-MOUSE-DIAG] 通道1 发送前取证。
+-        [self btRawLogSend:(pressed ? @"gcMouseDown" : @"gcMouseUp") dx:0 dy:0 btn:GLFW_MOUSE_BUTTON_RIGHT];
++        if (!weakMouseOwner || (pressed && AirGameSceneInactive())) return;
++        [weakMouseOwner btRawLogSend:(pressed ? @"gcMouseDown" : @"gcMouseUp") dx:0 dy:0 btn:GLFW_MOUSE_BUTTON_RIGHT];
+         CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_RIGHT, pressed, 0);
+     };
+     for (int i = 0; i < MIN(mouse.mouseInput.auxiliaryButtons.count, 5); i++) {
+         mouse.mouseInput.auxiliaryButtons[i].pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
++            if (!weakMouseOwner || (pressed && AirGameSceneInactive())) return;
+             CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_4 + i, pressed, 0);
+         };
+     }
+ 
+     mouse.mouseInput.scroll.xAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
+-        CallbackBridge_nativeSendScroll(value, value);
++        if (weakMouseOwner && !AirGameSceneInactive()) CallbackBridge_nativeSendScroll(value, 0);
+     };
+     mouse.mouseInput.scroll.yAxis.valueChangedHandler = ^(GCControllerAxisInput * _Nonnull axis, float value) {
+-        CallbackBridge_nativeSendScroll(-value, -value);
++        if (weakMouseOwner && !AirGameSceneInactive()) CallbackBridge_nativeSendScroll(0, -value);
+     };
+ 
+     if (getPrefBool(@"control.hardware_hide")) {
+@@ -2496,6 +2505,17 @@ static btRawAXFunc btRawAXGet(void) {
+     }
+ }
+ 
++- (void)unregisterMouseCallbacks:(GCMouse *)mouse {
++    GCMouseInput *input = mouse.mouseInput;
++    input.mouseMovedHandler = nil;
++    input.leftButton.pressedChangedHandler = nil;
++    input.middleButton.pressedChangedHandler = nil;
++    input.rightButton.pressedChangedHandler = nil;
++    [input.auxiliaryButtons makeObjectsPerformSelector:@selector(setPressedChangedHandler:) withObject:nil];
++    input.scroll.xAxis.valueChangedHandler = nil;
++    input.scroll.yAxis.valueChangedHandler = nil;
++}
++
+ // ★ [TAP-CLICK] 轻触即左键：判定本次轻触是否满足“位移 < 阈值 且 时长 < 阈值”，
+ // 满足则合成“一次完整的左键单击”(press + 33ms 后 release，位置取按下点)。
+ // 返回 YES 表示已按新逻辑处理，调用方不再走旧的“点按”分支。
+@@ -2769,18 +2789,7 @@ static btRawAXFunc btRawAXGet(void) {
+         if (keycode < 0) {
+             switch (keycode) {
+                 case SPECIALBTN_KEYBOARD:
+-                    if (held == 0) {
+-                        if (self.inputTextField.isFirstResponder) {
+-                            self.inputTextField.preventUnexpectedResign = NO;
+-                            [self.inputTextField resignFirstResponder];
+-                            self.inputTextField.preventUnexpectedResign = YES;
+-                            self.inputTextField.alpha = 1.0f;
+-                        } else {
+-                            self.inputTextField.preventUnexpectedResign = YES;
+-                            [self.inputTextField becomeFirstResponder];
+-                            self.inputTextField.text = @" ";
+-                        }
+-                    }
++                    if (held == 0) [self actionToggleKeyboard];
+                     break;
+                 case SPECIALBTN_MOUSEPRI:
+                     CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, held, 0);
+@@ -3677,10 +3686,35 @@ CALayer *Amethyst_SDL3RenderLayer(void) {
+     return (double)vmInfo.phys_footprint / (1024.0 * 1024.0);
+ }
+ 
++- (void)airResetInactiveInput {
++    [ControllerInput reset];
++    for (UIView *view in self.ctrlView.subviews) {
++        if ([view isKindOfClass:ControlJoystick.class]) [(ControlJoystick *)view resetInput];
++    }
++}
++
++- (void)airDetachGameInput {
++    if (self.airInputDetached) return;
++    self.airInputDetached = YES;
++    [ControllerInput detach];
++    for (GCMouse *mouse in GCMouse.mice) [self unregisterMouseCallbacks:mouse];
++    [GyroInput updateSensitivity:0 invertXAxis:NO];
++    [self.statsDisplayLink invalidate];
++    [self.statsTimer invalidate];
++    if (self.touchControllerTransportHandle >= 0) {
++        [TouchControllerBridge destroyTransport:self.touchControllerTransportHandle];
++        self.touchControllerTransportHandle = -1;
++    }
++    if (UIWindow.externalWindow && self.surfaceView.window == UIWindow.externalWindow)
++        [self switchToInternalDisplay];
++}
++
+ - (void)dealloc {
+     // ★ [GAME-LANDSCAPE] 幂等兜底：本 VC 销毁 = 游戏结束。正常退出走 UIKit_returnToSplitView（已 Exit），
+     //   这里覆盖异常路径（崩溃回收 / 曲面被直接替换）——重复 Exit 无副作用。
+     AmeGameLandscapeLockExit();
++    // Clear the global surface only if it still belongs to this game.
++    if (pojavWindow == _surfaceView) pojavWindow = nil;
+     // 停止 FPS/内存采样定时器与渲染循环
+     [self.statsTimer invalidate];
+     self.statsTimer = nil;
+diff --git a/Natives/TouchControllerBridge.m b/Natives/TouchControllerBridge.m
+index 0904be3..6176e95 100644
+--- a/Natives/TouchControllerBridge.m
++++ b/Natives/TouchControllerBridge.m
+@@ -118,12 +118,14 @@ static os_log_t touchControllerLog = NULL;
+ 
+     if (result > 0) {
+         // 成功接收数据
+-        [buffer appendBytes:tempBuffer length:result];
++        if (result > BUFFER_SIZE) {
++            os_log_error(touchControllerLog, "Transport returned more bytes than its receive buffer");
++            return -1;
++        }
++        [buffer replaceBytesInRange:NSMakeRange(0, buffer.length)
++                          withBytes:tempBuffer length:(NSUInteger)result];
+         os_log_debug(touchControllerLog, "Received %d bytes from transport %lld", result, handle);
+-    } else if (result == 0) {
+-        // 无数据可用
+-        os_log_debug(touchControllerLog, "No data available from transport %lld", handle);
+-    } else {
++    } else if (result < 0) {
+         // 接收失败
+         os_log_error(touchControllerLog, "Failed to receive from transport %lld", handle);
+     }
+diff --git a/Natives/customcontrols/ControlButton.m b/Natives/customcontrols/ControlButton.m
+index 1af387f..d2c5373 100644
+--- a/Natives/customcontrols/ControlButton.m
++++ b/Natives/customcontrols/ControlButton.m
+@@ -48,6 +48,15 @@
+     instance.titleLabel.lineBreakMode = NSLineBreakByCharWrapping;
+     instance.titleLabel.numberOfLines = 0;
+     instance.titleLabel.textAlignment = NSTextAlignmentCenter;
++    // Runtime and editor both address exactly four slots. Older layouts (and
++    // normal one-button imports) can have fewer; preserve valid slots and pad.
++    id mapping = propArray[@"keycodes"];
++    NSMutableArray *keys = [NSMutableArray arrayWithCapacity:4];
++    for (NSUInteger index = 0; index < 4; index++) {
++        id key = [mapping isKindOfClass:NSArray.class] && index < [mapping count] ? mapping[index] : nil;
++        [keys addObject:[key respondsToSelector:@selector(intValue)] ? @([key intValue]) : @0];
++    }
++    propArray[@"keycodes"] = keys;
+     instance.properties = propArray;
+ 
+     return instance;
+diff --git a/Natives/customcontrols/ControlJoystick.h b/Natives/customcontrols/ControlJoystick.h
+index 74d61a1..033be45 100644
+--- a/Natives/customcontrols/ControlJoystick.h
++++ b/Natives/customcontrols/ControlJoystick.h
+@@ -1,4 +1,5 @@
+ #import "ControlButton.h"
+ 
+ @interface ControlJoystick : ControlButton
++- (void)resetInput;
+ @end
+diff --git a/Natives/customcontrols/ControlJoystick.m b/Natives/customcontrols/ControlJoystick.m
+index 6417c38..1e2420c 100644
+--- a/Natives/customcontrols/ControlJoystick.m
++++ b/Natives/customcontrols/ControlJoystick.m
+@@ -4,21 +4,9 @@
+ #import "../UIKit+hook.h"
+ #import "../utils.h"
+ #include "../glfw_keycodes.h"
++#include "../input/AirControllerState.h"
+ 
+-// Left thumbstick directions
+-#define DIRECTION_EAST 0
+-#define DIRECTION_NORTH_EAST 1
+ #define DIRECTION_NORTH 2
+-#define DIRECTION_NORTH_WEST 3
+-//#define DIRECTION_WEST 4
+-#define DIRECTION_SOUTH_WEST 5
+-//#define DIRECTION_SOUTH 6
+-#define DIRECTION_SOUTH_EAST 7
+-
+-extern BOOL leftShiftHeld;
+-
+-extern CGFloat lastXValue; // lastHorizontalValue
+-extern CGFloat lastYValue; // lastVerticalValue
+ 
+ // From CustomControlsUtils
+ NSMutableDictionary* createButton(NSString* name, int* keycodes, NSString* dynamicX, NSString* dynamicY, CGFloat width, CGFloat height);
+@@ -27,6 +15,7 @@ NSMutableDictionary* createButton(NSString* name, int* keycodes, NSString* dynam
+ @property(nonatomic) UIView *background, *thumb;
+ @property(nonatomic) UIButton *fwdLockView;
+ @property(nonatomic) CGPoint mCenter;
++@property(nonatomic) unsigned movementMask;
+ @end
+ 
+ @implementation ControlJoystick
+@@ -105,7 +94,7 @@ NSMutableDictionary* createButton(NSString* name, int* keycodes, NSString* dynam
+ - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+     if (isControlModifiable) return;
+ 
+-    lastXValue = lastYValue = 0;
++    [ControllerInput setTouchCursorX:0 y:0];
+     if (isGrabbing && self.fwdLockView && CGRectContainsPoint(self.fwdLockView.frame, [touches.anyObject locationInView:self])) {
+         self.fwdLockView.center = self.thumb.center;
+     } else {
+@@ -118,80 +107,44 @@ NSMutableDictionary* createButton(NSString* name, int* keycodes, NSString* dynam
+     [super touchesCancelled:touches withEvent:event];
+     if (isControlModifiable) return;
+ 
+-    lastXValue = lastYValue = 0;
+-    self.thumb.center = self.mCenter;
+-    // Cancellation must never latch forward lock.
+-    [self callbackMoveX:0 Y:0];
++    [self resetInput];
+ }
+ 
+-- (void)callbackMoveX:(CGFloat)xValue Y:(CGFloat)yValue {
+-#ifdef DEBUG_JOYSTICK
+-    static UILabel *debugLabel;
+-    if (debugLabel == nil) {
+-        debugLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 200, 200)];
+-        debugLabel.lineBreakMode = NSLineBreakByWordWrapping;
+-        debugLabel.numberOfLines = 0;
+-        debugLabel.userInteractionEnabled = NO;
+-        [UIWindow.mainWindow addSubview:debugLabel];
++- (void)emitMovement:(unsigned)mask {
++    static const int keys[] = {GLFW_KEY_W, GLFW_KEY_A, GLFW_KEY_S, GLFW_KEY_D};
++    unsigned changed = self.movementMask ^ mask;
++    int mods = CallbackBridge_sdlHeldShift() ? GLFW_MOD_SHIFT : 0;
++    for (int i = 0; i < 4; i++) {
++        unsigned bit = 1u << i;
++        if (changed & bit) CallbackBridge_nativeSendKey(keys[i], 0, !!(mask & bit), mods);
+     }
+-#endif
++    self.movementMask = mask;
++}
++
++- (void)resetInput {
++    [ControllerInput setTouchCursorX:0 y:0];
++    self.thumb.center = self.mCenter;
++    self.fwdLockView.hidden = YES;
++    [self emitMovement:0];
++}
+ 
++- (void)callbackMoveX:(CGFloat)xValue Y:(CGFloat)yValue {
+     if (!isGrabbing) {
+-        // Update virtual mouse position
+-        lastXValue = xValue;
+-        lastYValue = yValue;
++        // Lift the world movement even if the finger released in a menu.
++        [self emitMovement:0];
++        [ControllerInput setTouchCursorX:xValue y:yValue];
++        self.fwdLockView.hidden = YES;
+         return;
+     }
+-
+-    static char lastDirection = -2;
+-    char direction = -1;
+-    // Flux 同款修复：沿轴正推时必有一分量为 0，要求两分量都非零会把四正方向
+-    // 误判为回中。这里测的是"偏离中心"，任一分量非零即成立。
++    [ControllerInput setTouchCursorX:0 y:0];
++    int direction = -1;
+     if (xValue != 0 || yValue != 0) {
+-        CGFloat degree = atan2f(yValue, xValue) * (180.0 / M_PI);
+-        if (degree < 0) {
+-            degree += 360;
+-        }
+-        direction = (int)((degree+22.5)/45.0) % 8;
+-#ifdef DEBUG_JOYSTICK
+-        debugLabel.text = [NSString stringWithFormat:@"x=%f\ny=%f\natan=%f\ndeg=%f\ndirection=%d, last=%d\npressW=%d A=%d S=%d D=%d", atan2f(yValue, xValue), xValue, yValue, degree, direction, lastDirection,
+-            direction >= DIRECTION_NORTH_EAST &&
+-            direction <= DIRECTION_NORTH_WEST,
+-            direction >= DIRECTION_NORTH_WEST &&
+-            direction <= DIRECTION_SOUTH_WEST,
+-            direction >= DIRECTION_SOUTH_WEST &&
+-            direction <= DIRECTION_SOUTH_EAST,
+-            direction == DIRECTION_SOUTH_EAST ||
+-            direction == DIRECTION_EAST ||
+-            direction == DIRECTION_NORTH_EAST];
+-#endif
++        CGFloat angle = atan2f(yValue, xValue) * (180.0 / M_PI);
++        if (angle < 0) angle += 360;
++        direction = (int)((angle + 22.5) / 45.0) % 8;
+     }
+-    if (lastDirection == direction) {
+-        return;
+-    }
+-
+-    // Update WASD states
+-    int mod = leftShiftHeld ? GLFW_MOD_SHIFT : 0;
+-    CallbackBridge_nativeSendKey(GLFW_KEY_W, 0,
+-        direction >= DIRECTION_NORTH_EAST &&
+-        direction <= DIRECTION_NORTH_WEST,
+-        mod);
+-    CallbackBridge_nativeSendKey(GLFW_KEY_A, 0,
+-        direction >= DIRECTION_NORTH_WEST &&
+-        direction <= DIRECTION_SOUTH_WEST,
+-        mod);
+-    CallbackBridge_nativeSendKey(GLFW_KEY_S, 0,
+-        direction >= DIRECTION_SOUTH_WEST &&
+-        direction <= DIRECTION_SOUTH_EAST,
+-        mod);
+-    CallbackBridge_nativeSendKey(GLFW_KEY_D, 0,
+-        direction == DIRECTION_SOUTH_EAST ||
+-        direction == DIRECTION_EAST ||
+-        direction == DIRECTION_NORTH_EAST,
+-        mod);
+-
++    [self emitMovement:airControllerDirectionMask(direction)];
+     self.fwdLockView.hidden = direction != DIRECTION_NORTH;
+-    lastDirection = direction;
+ }
+ 
+ - (void)setFrame:(CGRect)frame {
+diff --git a/Natives/customcontrols/CustomControlsUtils.m b/Natives/customcontrols/CustomControlsUtils.m
+index c4150a2..fa88b72 100644
+--- a/Natives/customcontrols/CustomControlsUtils.m
++++ b/Natives/customcontrols/CustomControlsUtils.m
+@@ -1,3 +1,4 @@
++#include <math.h>
+ #import "ControlDrawer.h"
+ #import "ControlJoystick.h"
+ #import "ControlSubButton.h"
+@@ -115,6 +116,7 @@ void convertV1Layout(NSMutableDictionary* dict) {
+     for (NSMutableDictionary *btnDict in (NSMutableArray *)dict[@"mControlDataList"]) {
+         NSMutableArray *keycodes = [NSMutableArray arrayWithCapacity:4];
+         CGFloat scale = [dict[@"scaledAt"] floatValue];
++        if (!(scale > 0) || !isfinite(scale)) scale = 100.0;
+ 
+         // default values
+         btnDict[@"bgColor"] = @(0x4d000000);
+@@ -135,23 +137,23 @@ void convertV1Layout(NSMutableDictionary* dict) {
+         [btnDict removeObjectForKey:@"isRound"];
+ 
+         // keycode -> keycodes[0]
+-        [keycodes addObject:btnDict[@"keycode"]];
++        [keycodes addObject:btnDict[@"keycode"] ?: @0];
+         [btnDict removeObjectForKey:@"keycode"];
+ 
+         // alt -> keycodes[i++]
+-        if ([dict[@"holdAlt"] boolValue] == YES) {
++        if ([(btnDict[@"holdAlt"] ?: dict[@"holdAlt"]) boolValue] == YES) {
+             [keycodes addObject:@(GLFW_KEY_LEFT_ALT)];
+         }
+         [btnDict removeObjectForKey:@"holdAlt"];
+ 
+         // ctrl -> keycodes[i++]
+-        if ([dict[@"holdCtrl"] boolValue] == YES) {
++        if ([(btnDict[@"holdCtrl"] ?: dict[@"holdCtrl"]) boolValue] == YES) {
+             [keycodes addObject:@(GLFW_KEY_LEFT_CONTROL)];
+         }
+         [btnDict removeObjectForKey:@"holdCtrl"];
+ 
+         // shift -> keycodes[i++]
+-        if ([dict[@"holdShift"] boolValue] == YES) {
++        if ([(btnDict[@"holdShift"] ?: dict[@"holdShift"]) boolValue] == YES) {
+             [keycodes addObject:@(GLFW_KEY_LEFT_SHIFT)];
+         }
+         [btnDict removeObjectForKey:@"holdShift"];
+diff --git a/Natives/input/AirControllerState.h b/Natives/input/AirControllerState.h
+new file mode 100644
+index 0000000..763d296
+--- /dev/null
++++ b/Natives/input/AirControllerState.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include <stdbool.h>
++
++// Input codes use 0 for an unbound physical button. Triggers occupy slots
++// outside the standard 0-14 buttons; the GLFW constants aren't contiguous.
++typedef struct { int held[17]; unsigned movement; } AirControllerState;
++static inline int airControllerSlot(int button, int leftTrigger, int rightTrigger) {
++    if (button >= 0 && button < 15) return button;
++    return button == leftTrigger ? 15 : button == rightTrigger ? 16 : -1;
++}
++static inline int airControllerEdge(AirControllerState *s, int slot, bool down, int mapped) {
++    if (slot < 0 || slot >= 17) return 0;
++    int key = down ? mapped : s->held[slot];
++    if (!key || (down && s->held[slot])) return 0;
++    s->held[slot] = down ? key : 0;
++    // Two buttons can be mapped to the same modifier. Finish the last hold,
++    // not the first release.
++    for (int i=0; i<17; i++) if (i != slot && s->held[i] == key) return 0;
++    return key;
++}
++static inline unsigned airControllerDirectionMask(int direction) {
++    const unsigned masks[] = {8,9,1,3,2,6,4,12}; // W=1 A=2 S=4 D=8
++    return direction >= 0 && direction < 8 ? masks[direction] : 0;
++}
++static inline double airInputFrameScale(double previous, double now) {
++    double seconds = now - previous;
++    return previous > 0 && seconds > 0 && seconds <= 0.1 ? seconds * 60 : 0;
++}
+diff --git a/Natives/input/ControllerInput.h b/Natives/input/ControllerInput.h
+index 62d142b..75ab113 100644
+--- a/Natives/input/ControllerInput.h
++++ b/Natives/input/ControllerInput.h
+@@ -6,6 +6,10 @@
+ + (void)initKeycodeTable;
+ + (void)registerControllerCallbacks:(GCController *)controller;
+ + (void)unregisterControllerCallbacks:(GCController *)controller;
+++ (BOOL)hasActiveController;
+++ (void)setTouchCursorX:(CGFloat)x y:(CGFloat)y;
+++ (void)reset;
+++ (void)detach;
+ + (void)tick;
+ 
+ @end
+diff --git a/Natives/input/ControllerInput.m b/Natives/input/ControllerInput.m
+index f15a9ed..bf6a29a 100644
+--- a/Natives/input/ControllerInput.m
++++ b/Natives/input/ControllerInput.m
+@@ -5,27 +5,17 @@
+ #import "../utils.h"
+ 
+ #include "../glfw_keycodes.h"
++#include "AirControllerState.h"
+ 
+-// Left thumbstick directions
+-#define DIRECTION_EAST 0
+-#define DIRECTION_NORTH_EAST 1
+-//#define DIRECTION_NORTH 2
+-#define DIRECTION_NORTH_WEST 3
+-//#define DIRECTION_WEST 4
+-#define DIRECTION_SOUTH_WEST 5
+-//#define DIRECTION_SOUTH 6
+-#define DIRECTION_SOUTH_EAST 7
+-#define MOUSE_MAX_ACCELERATION 2
+-
+-CFAbsoluteTime lastFrameTime;
+-CGFloat lastXValue; // lastHorizontalValue
+-CGFloat lastYValue; // lastVerticalValue
++static CFAbsoluteTime lastFrameTime;
++static CGFloat touchCursorX, touchCursorY;
++static __weak GCController *activeController;
++static AirControllerState inputState;
++static BOOL toggleShiftHeld;
++static NSArray *gameMap, *menuMap;
+ 
+ @implementation ControllerInput
+ 
+-NSMutableDictionary *gameMap, *menuMap;
+-BOOL leftShiftHeld;
+-
+ + (void)initKeycodeTable {
+     if (gameMap && menuMap) {
+         return;
+@@ -35,33 +25,21 @@ BOOL leftShiftHeld;
+     NSString *gamepadPath = [NSString stringWithFormat:@"%s/controlmap/gamepads/%@", getenv("POJAV_HOME"), controlFile];
+     NSMutableDictionary *gamepadJSON = parseJSONFromFile(gamepadPath);
+     
+-    gameMap = gamepadJSON[@"mGameMappingList"];
+-    menuMap = gamepadJSON[@"mMenuMappingList"];
++    id game = [gamepadJSON isKindOfClass:NSDictionary.class] ? gamepadJSON[@"mGameMappingList"] : nil;
++    id menu = [gamepadJSON isKindOfClass:NSDictionary.class] ? gamepadJSON[@"mMenuMappingList"] : nil;
++    gameMap = [game isKindOfClass:NSArray.class] ? game : @[];
++    menuMap = [menu isKindOfClass:NSArray.class] ? menu : @[];
+ }
+ 
+-+ (void)sendKeyEvent:(int)controllerKeycode pressed:(BOOL)pressed {
+-    int keycode;
+-    __block NSMutableDictionary *mapping;
+-    if (isGrabbing) {
+-        mapping = gameMap;
+-    } else {
+-        mapping = menuMap;
+-    }
+-    
+-    for (NSMutableDictionary *buttonDict in mapping) {
+-        if(controllerKeycode == [buttonDict[@"gamepad_button"] intValue]) {
+-            keycode = [buttonDict[@"keycode"] intValue];
+-        }
+-    }
+-
+++ (void)emitMappedKey:(int)keycode pressed:(BOOL)pressed {
+     switch (keycode) {
+         case GLFW_KEY_UNKNOWN:
+             // Do nothing
+             break;
+         case -GLFW_KEY_LEFT_SHIFT:
+             if (!pressed) {
+-                leftShiftHeld = !leftShiftHeld;
+-                CallbackBridge_nativeSendKey(GLFW_KEY_LEFT_SHIFT, 0, leftShiftHeld, 0);
++                toggleShiftHeld = !toggleShiftHeld;
++                CallbackBridge_nativeSendKey(GLFW_KEY_LEFT_SHIFT, 0, toggleShiftHeld, 0);
+             }
+             break;
+         case SPECIALBTN_MOUSEPRI:
+@@ -74,22 +52,77 @@ BOOL leftShiftHeld;
+             CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_RIGHT, pressed, 0);
+             break;
+         case SPECIALBTN_SCROLLUP:
+-            CallbackBridge_nativeSendScroll(0, pressed ? 1 : 0);
++            if (pressed) CallbackBridge_nativeSendScroll(0, 1);
+             break;
+         case SPECIALBTN_SCROLLDOWN:
+-            CallbackBridge_nativeSendScroll(0, pressed ? -1 : 0);
++            if (pressed) CallbackBridge_nativeSendScroll(0, -1);
+             break;
+         default:
+-            if (keycode == GLFW_KEY_LEFT_SHIFT) {
+-                leftShiftHeld = pressed;
+-            }
+             CallbackBridge_nativeSendKey(keycode, 0, pressed, 0);
+             break;
+     }
+ }
+ 
+++ (void)sendKeyEvent:(int)controllerKeycode pressed:(BOOL)pressed {
++    if (!activeController || ![SurfaceViewController isRunning] || AirGameSceneInactive()) return;
++    int slot = airControllerSlot(controllerKeycode, GLFW_GAMEPAD_BUTTON_LEFT_TRIGGER, GLFW_GAMEPAD_BUTTON_RIGHT_TRIGGER);
++    int mapped = GLFW_KEY_UNKNOWN;
++    if (pressed) {
++        for (id item in (isGrabbing ? gameMap : menuMap)) {
++            if (![item isKindOfClass:NSDictionary.class]) continue;
++            id button = item[@"gamepad_button"], key = item[@"keycode"];
++            if ([button isKindOfClass:NSNumber.class] && [key isKindOfClass:NSNumber.class] &&
++                [button intValue] == controllerKeycode) mapped = [key intValue];
++        }
++    }
++    int edge = airControllerEdge(&inputState, slot, pressed, mapped);
++    if (edge) [self emitMappedKey:edge pressed:pressed];
++}
++
+++ (void)emitMovement:(unsigned)mask {
++    static const int keys[] = {GLFW_KEY_W, GLFW_KEY_A, GLFW_KEY_S, GLFW_KEY_D};
++    unsigned changed = inputState.movement ^ mask;
++    for (int i = 0; i < 4; i++) {
++        unsigned bit = 1u << i;
++        if (changed & bit) CallbackBridge_nativeSendKey(keys[i], 0, !!(mask & bit), 0);
++    }
++    inputState.movement = mask;
++}
++
+++ (void)setTouchCursorX:(CGFloat)x y:(CGFloat)y {
++    touchCursorX = x;
++    touchCursorY = y;
++}
++
+++ (void)reset {
++    for (int i = 0; i < 17; i++) {
++        int edge = airControllerEdge(&inputState, i, false, 0);
++        // Cancelling a hold is not a request to toggle crouch.
++        if (edge && edge != -GLFW_KEY_LEFT_SHIFT) [self emitMappedKey:edge pressed:NO];
++    }
++    if (toggleShiftHeld) {
++        toggleShiftHeld = NO;
++        CallbackBridge_nativeSendKey(GLFW_KEY_LEFT_SHIFT, 0, 0, 0);
++    }
++    [self emitMovement:0];
++    [self setTouchCursorX:0 y:0];
++    lastFrameTime = 0;
++}
++
+++ (void)detach {
++    [self unregisterControllerCallbacks:activeController];
++}
++
+++ (BOOL)hasActiveController {
++    return activeController != nil;
++}
++
+ + (void)registerControllerCallbacks:(GCController *)controller {
+     GCExtendedGamepad *gamepad = controller.extendedGamepad;
++    if (!gamepad || activeController != nil) return;
++    activeController = controller;
++    controller.handlerQueue = dispatch_get_main_queue();
++    [self initKeycodeTable];
+ 
+     gamepad.leftShoulder.pressedChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+         [self sendKeyEvent:GLFW_GAMEPAD_BUTTON_LEFT_BUMPER pressed:pressed];
+@@ -140,52 +173,6 @@ BOOL leftShiftHeld;
+         [self sendKeyEvent:GLFW_GAMEPAD_BUTTON_DPAD_RIGHT pressed:pressed];
+     };
+ 
+-    gamepad.leftThumbstick.valueChangedHandler = ^(GCControllerDirectionPad * _Nonnull dpad, float xValue, float yValue) {
+-        if (!isGrabbing) {
+-            // Update virtual mouse position
+-            lastXValue = xValue;
+-            lastYValue = yValue;
+-            return;
+-        }
+-
+-        static char lastLThumbDirection = -2;
+-        char direction = -1;
+-        // 同 ControlJoystick：测"偏离中心"用或而非与。手柄更常见——GCController
+-        // 在死区内把轴直接 snap 到 0，前推带轻微侧漂也会被误判为静止。
+-        if (xValue != 0 || yValue != 0) {
+-            CGFloat degree = atan2f(yValue, xValue) * (180.0 / M_PI);
+-            if (degree < 0) {
+-                degree += 360;
+-            }
+-            direction = (int)((degree+22.5)/45.0) % 8;
+-        }
+-        if (lastLThumbDirection == direction) {
+-            return;
+-        }
+-
+-        // Update WASD states
+-        CallbackBridge_nativeSendKey(GLFW_KEY_W, 0,
+-            direction >= DIRECTION_NORTH_EAST &&
+-            direction <= DIRECTION_NORTH_WEST, 0);
+-        CallbackBridge_nativeSendKey(GLFW_KEY_A, 0,
+-            direction >= DIRECTION_NORTH_WEST &&
+-            direction <= DIRECTION_SOUTH_WEST, 0);
+-        CallbackBridge_nativeSendKey(GLFW_KEY_S, 0,
+-            direction >= DIRECTION_SOUTH_WEST &&
+-            direction <= DIRECTION_SOUTH_EAST, 0);
+-        CallbackBridge_nativeSendKey(GLFW_KEY_D, 0,
+-            direction == DIRECTION_SOUTH_EAST ||
+-            direction == DIRECTION_EAST ||
+-            direction == DIRECTION_NORTH_EAST, 0);
+-
+-        lastLThumbDirection = direction;
+-    };
+-    gamepad.rightThumbstick.valueChangedHandler = ^(GCControllerDirectionPad * _Nonnull dpad, float xValue, float yValue) {
+-        if (isGrabbing) {
+-            lastXValue = xValue;
+-            lastYValue = yValue;
+-        }
+-    };
+     gamepad.leftThumbstickButton.pressedChangedHandler = ^(GCControllerButtonInput * _Nonnull button, float value, BOOL pressed) {
+         [self sendKeyEvent:GLFW_GAMEPAD_BUTTON_LEFT_THUMB pressed:pressed];
+     };
+@@ -198,30 +185,45 @@ BOOL leftShiftHeld;
+  * Send the new mouse position, computing the delta
+  */
+ + (void)tick {
+-    // There isn't a convenient way to get ns, use ms at this point
+-    CGFloat frameTime = CACurrentMediaTime();
+-    // GameController automatically performs deadzone calculations
+-    // so we just take the raw input
+-    if (lastFrameTime != 0 && (lastXValue != 0 || lastYValue != 0)) {
+-        CGFloat acceleration = pow(MathUtils_dist(0, 0, lastXValue, lastYValue), MOUSE_MAX_ACCELERATION); // magnitude
+-        if (acceleration > 1) acceleration = 1;
+-
+-        // Compute delta since last tick time
+-        CGFloat deltaX = lastXValue * acceleration * 18;
+-        CGFloat deltaY = -lastYValue * acceleration * 18;
+-        CGFloat deltaTimeScale = (frameTime - lastFrameTime) / (1.0/60.0); // Scale of 1 = 60Hz
+-        deltaX *= deltaTimeScale;
+-        deltaY *= deltaTimeScale;
+-
+-        SurfaceViewController *vc = [SurfaceViewController currentInstance];
+-        if (vc) {
+-            [vc sendTouchPoint:CGPointMake(deltaX, deltaY) withEvent:ACTION_MOVE_MOTION];
+-        }
++    GCExtendedGamepad *pad = activeController.extendedGamepad;
++    if (AirGameSceneInactive()) {
++        lastFrameTime = 0;
++        return;
++    }
++
++    // Poll on the display-link thread so focus changes (without a stick event)
++    // release WASD, and the newly selected stick cannot retain an old delta.
++    BOOL grabbed = isGrabbing;
++    float x = pad.leftThumbstick.xAxis.value, y = pad.leftThumbstick.yAxis.value;
++    int direction = -1;
++    if (grabbed && (x != 0 || y != 0)) {
++        double angle = atan2f(y, x) * (180.0 / M_PI);
++        if (angle < 0) angle += 360;
++        direction = (int)((angle + 22.5) / 45.0) % 8;
++    }
++    [self emitMovement:airControllerDirectionMask(direction)];
++
++    if (grabbed) {
++        x = pad.rightThumbstick.xAxis.value;
++        y = pad.rightThumbstick.yAxis.value;
++    } else if (touchCursorX != 0 || touchCursorY != 0) {
++        x = touchCursorX;
++        y = touchCursorY;
+     }
+-    lastFrameTime = frameTime;
++    CGFloat now = CACurrentMediaTime();
++    CGFloat scale = airInputFrameScale(lastFrameTime, now);
++    lastFrameTime = now;
++    if (!scale || (!x && !y)) return;
++    CGFloat speed = MIN(1, x*x + y*y) * 18 * scale;
++    [[SurfaceViewController currentInstance] sendTouchPoint:CGPointMake(x * speed, -y * speed)
++                                                   withEvent:ACTION_MOVE_MOTION];
+ }
+ 
+ + (void)unregisterControllerCallbacks:(GCController *)controller {
++    if (!controller || controller != activeController) return;
++    [self reset];
++    activeController = nil;
++    gameMap = menuMap = nil;
+     GCExtendedGamepad *gamepad = controller.extendedGamepad;
+     gamepad.leftShoulder.pressedChangedHandler = nil;
+     gamepad.rightShoulder.pressedChangedHandler = nil;
+@@ -238,8 +240,6 @@ BOOL leftShiftHeld;
+     gamepad.dpad.down.pressedChangedHandler = nil;
+     gamepad.dpad.left.pressedChangedHandler = nil;
+     gamepad.dpad.right.pressedChangedHandler = nil;
+-    gamepad.leftThumbstick.valueChangedHandler = nil;
+-    gamepad.rightThumbstick.valueChangedHandler = nil;
+     gamepad.leftThumbstickButton.pressedChangedHandler = nil;
+     gamepad.rightThumbstickButton.pressedChangedHandler = nil;
+ }
+diff --git a/Natives/input/GyroInput.m b/Natives/input/GyroInput.m
+index 961f563..6196421 100644
+--- a/Natives/input/GyroInput.m
++++ b/Natives/input/GyroInput.m
+@@ -3,6 +3,7 @@
+ #import "GyroInput.h"
+ #import "../SurfaceViewController.h"
+ #import "../utils.h"
++#include "AirControllerState.h"
+ 
+ @implementation GyroInput
+ 
+@@ -13,7 +14,9 @@ static BOOL gyroInvertAxis, gyroSwapAxis;
+ static CMMotionManager* cmInstance;
+ 
+ + (void)updateOrientation {
+-    UIInterfaceOrientation orientation = UIApplication.sharedApplication.windows[0].windowScene.interfaceOrientation;
++    UIWindow *window = [SurfaceViewController currentInstance].viewIfLoaded.window ?: UIWindow.mainWindow;
++    UIInterfaceOrientation orientation = window.windowScene.interfaceOrientation;
++    lastFrameTime = 0;
+     gyroInvertAxis =
+         orientation==UIInterfaceOrientationPortraitUpsideDown ||
+         orientation==UIInterfaceOrientationLandscapeLeft;
+@@ -37,7 +40,7 @@ static CMMotionManager* cmInstance;
+ }
+ 
+ + (void)tick {
+-    if (!isGrabbing || gyroSensitivity == 0) {
++    if (AirGameSceneInactive() || !isGrabbing || gyroSensitivity == 0) {
+         lastFrameTime = 0;
+         return;
+     }
+@@ -52,11 +55,10 @@ static CMMotionManager* cmInstance;
+ 
+     // Compute delta since last tick time
+     CGFloat frameTime = CACurrentMediaTime();
+-    CGFloat factor = gyroSensitivity;
+-    if (lastFrameTime != 0) {
+-        CGFloat deltaTimeScale = (frameTime - lastFrameTime) / (1.0/60.0); // Scale of 1 = 60Hz
+-        factor *= deltaTimeScale;
+-    }
++    CGFloat scale = airInputFrameScale(lastFrameTime, frameTime);
++    lastFrameTime = frameTime;
++    if (!scale) return;
++    CGFloat factor = gyroSensitivity * scale;
+ 
+     // 100% sensitivity -> 1:1 ratio between real world and ingame camera
+     if (gyroInvertAxis) {
+@@ -75,7 +77,6 @@ static CMMotionManager* cmInstance;
+         [vc sendTouchPoint:CGPointMake(lastXValue, lastYValue) withEvent:ACTION_MOVE_MOTION];
+     }
+ 
+-    lastFrameTime = frameTime;
+ }
+ 
+ @end
+diff --git a/Natives/ios_uikit_bridge.m b/Natives/ios_uikit_bridge.m
+index 2db9ca4..bb4228d 100644
+--- a/Natives/ios_uikit_bridge.m
++++ b/Natives/ios_uikit_bridge.m
+@@ -289,6 +289,8 @@ void UIKit_returnToSplitView() {
+             return;
+         }
+ 
++        // Retire hardware input before the launcher can start another game.
++        [[SurfaceViewController currentInstance] airDetachGameInput];
+         // Return from SurfaceViewController
+         [UIView animateWithDuration:0.2 animations:^{
+             window.alpha = 0;

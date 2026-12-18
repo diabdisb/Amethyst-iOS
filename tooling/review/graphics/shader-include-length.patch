@@ -1,0 +1,32 @@
+--- a/Natives/shaderc_shim.c
++++ b/Natives/shaderc_shim.c
+@@ -1135,11 +1135,15 @@
+             pthread_mutex_unlock(&ame_opt_shadow_lock);
+         }
+         if (inc_resolver != NULL) {
++            // The expander clears its output length on failure. Preserve the
++            // original pointer AND length until we have a replacement buffer.
++            size_t expanded_size = 0;
+             ame_expanded_local = ame_include_expand(
+                 source, source_size, input_file, inc_resolver, inc_ud,
+-                inc_releaser, inc_ud, &source_size);
++                inc_releaser, inc_ud, &expanded_size);
+             if (ame_expanded_local != NULL) {
+                 source = ame_expanded_local;
++                source_size = expanded_size;
+                 fprintf(stderr,
+                         "[shaderc-shim] compile#%d #include expanded: %zu -> %zu "
+                         "bytes (resolver=%p)\n",
+--- a/Natives/shaderc_include.c
++++ b/Natives/shaderc_include.c
+@@ -145,8 +145,9 @@
+     while (p < end) {
+         const char *hit = (const char *)memchr(p, '#', (size_t)(end - p));
+         if (hit == NULL) return 0;
+-        if ((size_t)(end - hit) >= 8 && memcmp(hit, "#include", 8) == 0) return 1;
+         p = hit + 1;
++        while (p < end && (*p == ' ' || *p == '\t')) p++;
++        if ((size_t)(end - p) >= 7 && memcmp(p, "include", 7) == 0) return 1;
+     }
+     return 0;
+ }

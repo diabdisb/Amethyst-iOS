@@ -9,6 +9,7 @@ on:
     branches-ignore:
       - 'l10n_main'
       - 'minecraft-26.4-ios'
+      - 'air-v[0-9]*'   # Maintenance IPAs use the dedicated hosted workflow.
   workflow_dispatch:
 
 jobs:

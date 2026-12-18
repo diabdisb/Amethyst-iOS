@@ -1,0 +1,23 @@
+--- a/Natives/ctxbridges/bridge_tbl.h
++++ b/Natives/ctxbridges/bridge_tbl.h
+@@ -24,7 +24,8 @@
+ void (*br_swap_interval)(int swapInterval);
+ void (*br_terminate)();
+ 
+-static __thread basic_render_window_t* currentBundle;
++// One current context per thread, shared by the call dispatcher and backends.
++extern __thread basic_render_window_t* currentBundle;
+ static inline basic_render_window_t* br_get_current() {
+     return currentBundle;
+ }
+--- a/Natives/egl_bridge.m
++++ b/Natives/egl_bridge.m
+@@ -195,6 +195,8 @@
+     if (!br_terminate) return;
+     br_terminate();
+ }
++
++__thread basic_render_window_t* currentBundle;
+ 
+ void* pojavGetCurrentContext() {
+     return br_get_current();

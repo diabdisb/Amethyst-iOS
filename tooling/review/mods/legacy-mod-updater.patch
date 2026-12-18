@@ -1,0 +1,368 @@
+diff --git a/Natives/AirModLookup.h b/Natives/AirModLookup.h
+new file mode 100644
+index 00000000..39c21d27
+--- /dev/null
++++ b/Natives/AirModLookup.h
+@@ -0,0 +1,12 @@
++#pragma once
++// Caller holds one lock for the entire update. The winning callback may use
++// its own result after unlocking, avoiding a shared payload or two dispatchers.
++enum AirModLookupDecision { AIR_MOD_WAIT, AIR_MOD_USE, AIR_MOD_MISS };
++typedef struct { unsigned tried; int finished; } AirModLookup;
++static inline enum AirModLookupDecision airRecordModLookup(AirModLookup *s, unsigned source, int usable) {
++    if (s->finished || (source != 1 && source != 2) || (s->tried & source)) return AIR_MOD_WAIT;
++    s->tried |= source;
++    if (usable) { s->finished = 1; return AIR_MOD_USE; }
++    if (s->tried == 3) { s->finished = 1; return AIR_MOD_MISS; }
++    return AIR_MOD_WAIT;
++}
+diff --git a/Natives/ModUpdateService.m b/Natives/ModUpdateService.m
+index e853595b..99499f65 100644
+--- a/Natives/ModUpdateService.m
++++ b/Natives/ModUpdateService.m
+@@ -1,4 +1,5 @@
+ #import "ModUpdateService.h"
++#import "AirModLookup.h"
+ #import "installer/modpack/ModrinthAPI.h"
+ #import "installer/modpack/CurseForgeAPI.h"
+ #import "CurseForgeMurmurHash.h"
+@@ -64,48 +65,15 @@
+         return;
+     }
+ 
+-    // 共享状态：用于双源抢答的同步控制
+-    NSObject *lock = [[NSObject alloc] init];
+-    __block BOOL resolved = NO;            // 是否已经决定（命中或两个源都失败）
+-    __block BOOL modrinthDone = NO;        // Modrinth 反查是否完成
+-    __block BOOL curseforgeDone = NO;      // CurseForge 反查是否完成
+-    __block NSMutableDictionary *winnerResult = nil;  // 命中源返回的项目字典
+-    __block NSNumber *winnerSource = nil;              // 命中源（1=Modrinth, 2=CurseForge）
+-
+-    // 抢答核心逻辑：任一源返回非空即采用，若先返回者为空则等待另一源
++    NSObject *lock = [NSObject new];
++    __block AirModLookup state = {0};
+     void (^tryResolve)(NSMutableDictionary *_Nullable, NSNumber *) = ^(NSMutableDictionary *_Nullable result, NSNumber *source) {
++        BOOL usable = [self extractProjectIDFromDict:result source:source].length > 0;
++        enum AirModLookupDecision decision;
+         @synchronized(lock) {
+-            // 已决定则直接丢弃后到的结果（软取消）
+-            if (resolved) return;
+-
+-            if (result && result.count > 0) {
+-                // 命中：采用该源结果
+-                resolved = YES;
+-                winnerResult = result;
+-                winnerSource = source;
+-            } else {
+-                // 当前源未命中，检查是否两个源都已完成
+-                if (modrinthDone && curseforgeDone) {
+-                    // 两个源都未命中，整体失败
+-                    resolved = YES;
+-                }
+-            }
+-        }
+-
+-        // 在锁外判断是否需要继续推进（避免持锁回调）
+-        BOOL shouldFetch = NO;
+-        BOOL shouldFail = NO;
+-        @synchronized(lock) {
+-            if (winnerResult && [winnerSource isEqual:source]) {
+-                shouldFetch = YES;
+-                // 取一次后清空，避免重复触发
+-                winnerSource = nil;
+-            } else if (resolved && !winnerResult) {
+-                shouldFail = YES;
+-            }
++            decision = airRecordModLookup(&state, source.unsignedIntValue, usable);
+         }
+-
+-        if (shouldFetch) {
++        if (decision == AIR_MOD_USE) {
+             // 命中后拉取该项目全部版本列表
+             [self fetchVersionsAndBuildResultWithProjectDict:result
+                                                        source:source
+@@ -114,7 +82,7 @@
+                                                        loader:loader
+                                                   projectType:projectType
+                                                    completion:completion];
+-        } else if (shouldFail) {
++        } else if (decision == AIR_MOD_MISS) {
+             // 两个源都未命中，主线程回调 nil
+             [self callCompletionOnMain:nil completion:completion];
+         }
+@@ -132,9 +100,6 @@
+                     r = nil;
+                 }
+             }
+-            @synchronized(lock) {
+-                modrinthDone = YES;
+-            }
+             tryResolve(r, @(1));
+         }
+     });
+@@ -155,9 +120,6 @@
+                     r = nil;
+                 }
+             }
+-            @synchronized(lock) {
+-                curseforgeDone = YES;
+-            }
+             tryResolve(r, @(2));
+         }
+     });
+@@ -233,9 +195,8 @@
+ 
+     // 3. 计算当前版本的发布日期（用于严格大于比较）
+     NSDate *currentDate = [self parseISO8601:currentVersion.datePublished];
+-    if (!currentDate && currentVersion.datePublished.length > 0) {
+-        currentDate = [self parseISO8601:currentVersion.datePublished];
+-    }
++    // A project match alone does not establish which version is installed.
++    if (!currentDate) return nil;
+ 
+     // 4. 确定加载器过滤策略（智能回退）
+     NSArray<NSString *> *effectiveLoaders = [self effectiveLoadersForMod:mod inputLoader:loader];
+@@ -248,7 +209,7 @@
+         if (!vDate) continue;
+ 
+         // 5.2 必须严格大于当前版本日期（当前版本日期未知时跳过该过滤）
+-        if (currentDate && [vDate compare:currentDate] != NSOrderedDescending) {
++        if ([vDate compare:currentDate] != NSOrderedDescending) {
+             continue;
+         }
+ 
+@@ -287,7 +248,7 @@
+ #pragma mark - 当前版本识别
+ 
+ /// 在全部版本列表中识别当前版本（反查命中的版本）
+-/// 优先级：fileId（CurseForge） > fileSHA1（Modrinth primaryFile） > versionNumber > 最新版本兜底
++/// Exact CurseForge file ID or a unique Modrinth SHA-1 match only.
+ - (ModVersion *)findCurrentVersionIn:(NSArray<ModVersion *> *)versions
+                                  mod:(ModItem *)mod
+                         projectDict:(NSDictionary *)projectDict
+@@ -306,53 +267,24 @@
+         }
+     }
+ 
+-    // 策略 2：Modrinth 用 fileSHA1 匹配 primaryFile 的 hashes.sha1
+-    if (mod.fileSHA1.length > 0) {
+-        for (ModVersion *v in versions) {
+-            NSDictionary *primaryFile = v.primaryFile;
+-            if (![primaryFile isKindOfClass:[NSDictionary class]]) continue;
+-            // Modrinth 格式：hashes[@"sha1"]
+-            id hashesVal = primaryFile[@"hashes"];
+-            if ([hashesVal isKindOfClass:[NSDictionary class]]) {
+-                NSString *sha1 = [hashesVal[@"sha1"] isKindOfClass:[NSString class]] ? hashesVal[@"sha1"] : nil;
+-                if (sha1 && [sha1 isEqualToString:mod.fileSHA1]) {
+-                    return v;
+-                }
+-            }
+-            // 兜底：URL 中包含 sha1（Modrinth 文件 URL 通常以 sha1 为文件名）
+-            NSString *url = [primaryFile[@"url"] isKindOfClass:[NSString class]] ? primaryFile[@"url"] : nil;
+-            if (url && [url containsString:mod.fileSHA1]) {
+-                return v;
++    // Modrinth may list the installed JAR after a different primary file.
++    // Compare publisher-declared file hashes, not version labels or URL text.
++    if ([apiSource intValue] != 1 || mod.fileSHA1.length != 40) return nil;
++    ModVersion *match = nil;
++    for (ModVersion *v in versions) {
++        id list = v.rawDictionary[@"files"];
++        if (![list isKindOfClass:NSArray.class]) continue;
++        for (id file in list) {
++            id hashes = [file isKindOfClass:NSDictionary.class] ? file[@"hashes"] : nil;
++            id hash = [hashes isKindOfClass:NSDictionary.class] ? hashes[@"sha1"] : nil;
++            if ([hash isKindOfClass:NSString.class] &&
++                [hash caseInsensitiveCompare:mod.fileSHA1] == NSOrderedSame) {
++                if (match && match != v) return nil;
++                match = v;
+             }
+         }
+     }
+-
+-    // 策略 3：用版本号匹配（mod.version 与 versionNumber 比较）
+-    if (mod.version.length > 0) {
+-        for (ModVersion *v in versions) {
+-            if ([v.versionNumber isEqualToString:mod.version]) {
+-                return v;
+-            }
+-        }
+-    }
+-
+-    // 策略 4：CurseForge 用 fileId 与 ModVersion.fileId 匹配（mod 无 fileId 字段，跳过）
+-
+-    // 策略 5：兜底，只有一个版本时直接返回
+-    if (versions.count == 1) {
+-        return versions.firstObject;
+-    }
+-
+-    // 策略 6：兜底，返回降序排序后的第一个（最新版本）
+-    NSArray<ModVersion *> *sorted = [versions sortedArrayUsingComparator:^NSComparisonResult(ModVersion *_Nonnull v1, ModVersion *_Nonnull v2) {
+-        NSDate *d1 = [self parseISO8601:v1.datePublished];
+-        NSDate *d2 = [self parseISO8601:v2.datePublished];
+-        if (!d1 && !d2) return NSOrderedSame;
+-        if (!d1) return NSOrderedAscending;
+-        if (!d2) return NSOrderedDescending;
+-        return [d2 compare:d1];
+-    }];
+-    return sorted.firstObject;
++    return match;
+ }
+ 
+ #pragma mark - 加载器智能回退
+diff --git a/Natives/ModsManagerViewController.m b/Natives/ModsManagerViewController.m
+index 18799277..81df64dc 100644
+--- a/Natives/ModsManagerViewController.m
++++ b/Natives/ModsManagerViewController.m
+@@ -33,7 +33,9 @@
+ /// 更新检查结果（含本地文件路径与候选版本）
+ @property (nonatomic, strong) ModUpdateResult *result;
+ /// 对应的本地 ModItem（用于名称显示与文件替换）
+-@property (nonatomic, strong) ModItem *mod;
++@property (nonatomic, copy) NSString *oldHash;
++@property (nonatomic, copy) NSString *newHash;
++@property (nonatomic, copy) NSString *token;
+ /// 目标版本（candidateVersions 首个，即最新候选）
+ @property (nonatomic, strong) ModVersion *targetVersion;
+ /// 下载完成后的临时文件路径（下载成功时非空）
+@@ -1102,9 +1104,7 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+     dispatch_async(queue, ^{
+         // 阶段 1：补齐 SHA1（Modrinth 反查必需；大文件流式计算放后台）
+         for (ModItem *mod in mods) {
+-            if (mod.fileSHA1.length == 0) {
+-                mod.fileSHA1 = ModsManagerSHA1ForFile(mod.filePath);
+-            }
++            mod.fileSHA1 = ModsManagerSHA1ForFile(mod.filePath);
+         }
+ 
+         // 阶段 2：并发检查（dispatch_group 汇总 + 信号量限流 3）
+@@ -1214,7 +1214,7 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+ }
+ 
+ /// 执行更新：并发下载到临时目录（PLDownloadClient，带 SHA1 校验 + 镜像候选）
+-/// → 全部下载完成后替换文件（删旧 → 移新，保留旧文件的禁用状态）
++/// → promote each verified download over its original file only, keeping disabled state
+ /// → 清徽章、重新加载列表、汇总提示
+ - (void)performModUpdatesWithResults:(NSArray<ModUpdateResult *> *)results skipped:(NSInteger)skipped {
+     if (results.count == 0 || self.isUpdateBusy) return;
+@@ -1229,7 +1229,7 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+         task.targetVersion = target;
+         for (ModItem *mod in self.localMods) {
+             if ([mod.filePath isEqualToString:result.localFilePath]) {
+-                task.mod = mod;
++                task.oldHash = mod.fileSHA1.lowercaseString;
+                 break;
+             }
+         }
+@@ -1274,7 +1274,8 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+         NSString *sha1 = [hashes[@"sha1"] isKindOfClass:[NSString class]] ? hashes[@"sha1"] : nil;
+         NSURL *url = urlString.length > 0 ? [NSURL URLWithString:urlString] : nil;
+ 
+-        if (!url || fileName.length == 0) {
++        if (![url.scheme.lowercaseString isEqual:@"https"] || !url.host.length || url.user || url.password ||
++            ![fileName.lowercaseString hasSuffix:@".jar"] || !airHex(sha1.lowercaseString,40) || !airHex(task.oldHash,40)) {
+             task.downloadSucceeded = NO;
+             continue;
+         }
+@@ -1288,10 +1289,12 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+             request.candidateURLs = [PLMirrorCenter candidateURLsForOriginalURL:url
+                                                                    resourceType:PLMirrorResourceTypeAssetDownload];
+             // 版本文件自带 SHA1 → 启用校验（失败由下载器按镜像/退避节奏重试）
+-            request.expectedSHA1 = sha1.length > 0 ? sha1 : nil;
+-            request.destinationPath = [tempDir stringByAppendingPathComponent:fileName];
+-            request.taskIdentifier = [NSString stringWithFormat:@"modupdate-%@", [[NSUUID UUID] UUIDString]];
+-            request.allowZipFallbackCheck = YES; // 无 SHA1 时 zip EOCD 兜底
++            task.newHash = sha1.lowercaseString;
++            task.token = NSUUID.UUID.UUIDString;
++            request.expectedSHA1 = task.newHash;
++            request.destinationPath = [tempDir stringByAppendingPathComponent:task.token];
++            request.taskIdentifier = [@"modupdate-" stringByAppendingString:task.token];
++            request.allowZipFallbackCheck = NO;
+ 
+             [[PLDownloadClient sharedClient] startRequest:request
+                                                  progress:nil
+@@ -1337,47 +1340,25 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+             NSInteger failCount = 0;
+ 
+             for (ModUpdateTask *task in tasks) {
+-                NSString *fileName = task.result.localFilePath.lastPathComponent ?: localize(@"resman.common.unknown_file", nil);
+-                if (!task.downloadSucceeded || task.tempPath.length == 0) {
+-                    failCount++;
+-                    continue;
+-                }
+-                // 下载文件名优先（新版本文件名可能变化）
+-                NSDictionary *primaryFile = task.targetVersion.primaryFile;
+-                NSString *downloadName = [primaryFile isKindOfClass:[NSDictionary class]]
+-                    ? ([primaryFile[@"filename"] isKindOfClass:[NSString class]] ? primaryFile[@"filename"] : nil)
+-                    : nil;
+-                if (downloadName.length > 0) fileName = downloadName;
+-
+-                NSString *oldPath = task.result.localFilePath;
+-                NSString *oldDir = [oldPath stringByDeletingLastPathComponent];
+-                // 旧文件处于禁用状态（.disabled 后缀）时，新文件同样禁用，保留用户意图
+-                BOOL keepDisabled = [oldPath.lowercaseString hasSuffix:@".disabled"];
+-                NSString *newPath = [oldDir stringByAppendingPathComponent:fileName];
+-                if (keepDisabled && ![newPath.lowercaseString hasSuffix:@".disabled"]) {
+-                    newPath = [newPath stringByAppendingString:@".disabled"];
+-                }
+-
+-                @try {
+-                    // 删旧 → 移新（ZL2 ModUpdater 替换逻辑）
+-                    if ([fm fileExistsAtPath:oldPath]) {
+-                        [fm removeItemAtPath:oldPath error:nil];
+-                    }
+-                    if (![newPath isEqualToString:oldPath] && [fm fileExistsAtPath:newPath]) {
+-                        [fm removeItemAtPath:newPath error:nil];
+-                    }
+-                    NSError *moveError = nil;
+-                    if ([fm moveItemAtPath:task.tempPath toPath:newPath error:&moveError]) {
+-                        successCount++;
+-                        task.tempPath = nil; // 已移走，避免后续误判
+-                    } else {
+-                        failCount++;
+-                        NSLog(@"[ModsManager] Update replace failed (%@): %@", fileName, moveError);
++                if (!task.downloadSucceeded || !task.tempPath.length) { failCount++; continue; }
++                NSString *path = task.result.localFilePath, *leaf = path.lastPathComponent;
++                NSString *root = path.stringByDeletingLastPathComponent;
++                int dir = open(root.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
++                struct stat old,fresh; BOOL changed=NO;
++                if (dir >= 0 && [airHashAt(dir,leaf,&old)[@"sha1"] isEqual:task.oldHash]) {
++                    NSString *stage=[@".air-stage-" stringByAppendingString:task.token];
++                    if (linkat(AT_FDCWD,task.tempPath.fileSystemRepresentation,dir,stage.fileSystemRepresentation,0)==0) {
++                        NSString *backup=[@".air-batch-backup-" stringByAppendingString:task.token];
++                        if ([airHashAt(dir,stage,&fresh)[@"sha1"] isEqual:task.newHash]) {
++                            changed=airReplaceOneJar(dir,leaf.fileSystemRepresentation,stage.fileSystemRepresentation,
++                                                   backup.fileSystemRepresentation,&old,&fresh)==0;
++                            if (changed) unlinkat(dir,backup.fileSystemRepresentation,0);
++                        }
++                        unlinkat(dir,stage.fileSystemRepresentation,0);
+                     }
+-                } @catch (NSException *exception) {
+-                    failCount++;
+-                    NSLog(@"[ModsManager] Update replace exception (%@): %@", fileName, exception);
+                 }
++                if(dir>=0) close(dir);
++                if(changed) successCount++; else failCount++;
+             }
+ 
+             // 清理临时目录
+diff --git a/tests/air_mod_lookup.c b/tests/air_mod_lookup.c
+new file mode 100644
+index 00000000..f773c0a6
+--- /dev/null
++++ b/tests/air_mod_lookup.c
+@@ -0,0 +1,15 @@
++#include "AirModLookup.h"
++#include <assert.h>
++#include <stdio.h>
++int main(void) {
++    for (unsigned first=1; first<=2; ++first) for (int a=0; a<=1; ++a) for (int b=0; b<=1; ++b) {
++        unsigned second=3-first;
++        AirModLookup s={0};
++        assert(airRecordModLookup(&s,first,a)==(a?AIR_MOD_USE:AIR_MOD_WAIT));
++        assert(airRecordModLookup(&s,first,a)==AIR_MOD_WAIT);
++        assert(airRecordModLookup(&s,second,b)==(a?AIR_MOD_WAIT:b?AIR_MOD_USE:AIR_MOD_MISS));
++        assert(airRecordModLookup(&s,second,b)==AIR_MOD_WAIT);
++        assert(airRecordModLookup(&s,0,1)==AIR_MOD_WAIT);
++    }
++    puts("PASS: neither source, either hit, simultaneous hits in both serialized orders, duplicate callbacks");
++}

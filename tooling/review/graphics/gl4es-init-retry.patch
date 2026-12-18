@@ -1,0 +1,57 @@
+--- a/Natives/ctxbridges/gl4es_family_boot.m
++++ b/Natives/ctxbridges/gl4es_family_boot.m
+@@ -67,11 +67,11 @@
+ // GL4ESZL2 / NG-GL4ES 的 MakeCurrent 后初始化（队友 ame211 / ame208 的收敛）。
+ // 二者 vendored 树均构建带 NO_INIT_CONSTRUCTOR + 显式 initialize_gl4es，
+ // 故共用同一实现，只是传入的 dylib 名不同。
+-static void ame_gap_gl4es_family_init(const char *dylib) {
++static bool ame_gap_gl4es_family_init(const char *dylib) {
+     void *h = dlopen(dylib, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
+     if (h == NULL) {
+         NSLog(@"[RENDERER-GAP] %s image not loaded (RTLD_NOLOAD) -- initialize_gl4es NOT called", dylib);
+-        return;
++        return false;
+     }
+     ame_gap_load_bundled_angle_egl();
+     int resolver = 0;
+@@ -88,17 +88,21 @@
+         void *(*getCurCtx)(void) = (void *(*)(void))dlsym(ame_gap_gl4esEgl, "eglGetCurrentContext");
+         if (getCurCtx != NULL && getCurCtx() == NULL) {
+             NSLog(@"[RENDERER-GAP] %s boot deferred -- no current EGL context on this thread", dylib);
+-            return;
++            dlclose(h);
++            return false;
+         }
+     }
+     void (*init)(void) = (void (*)(void))dlsym(h, "initialize_gl4es");
+     if (init == NULL) {
+         NSLog(@"[RENDERER-GAP] %s: initialize_gl4es symbol missing -- cannot init", dylib);
+-        return;
++        dlclose(h);
++        return false;
+     }
+     init();
+     NSLog(@"[RENDERER-GAP] %s initialize_gl4es() called post-MakeCurrent (resolver=%@, handle=%p)",
+           dylib, resolver ? @"YES" : @"NO(egpa-missing)", h);
++    dlclose(h);
++    return true;
+ }
+ 
+ bool ame_gap_renderer_selected(void) {
+@@ -114,14 +118,12 @@
+ 
+     if (strcmp(r, RENDERER_NAME_GL4ESZL2) == 0) {
+         // GL4ESZL2：纯 C 字符串改写式着色器转换，无 glslang 依赖。
+-        ame_gap_gl4es_family_init(RENDERER_NAME_GL4ESZL2);
+-        s_done = 1;
++        s_done = ame_gap_gl4es_family_init(RENDERER_NAME_GL4ESZL2);
+     } else if (strcmp(r, RENDERER_NAME_NGGL4ES) == 0) {
+         // NG-GL4ES（"Krypton Wrapper"，Task206）：glslang + SPIRV-Cross 着色器管线，
+         // 同一 NO_INIT_CONSTRUCTOR 契约——必须在本处（真上下文 current 后）显式
+         // initialize_gl4es()，否则硬件探测会命中系统 GLESv2 stub → SIGSEGV。
+-        ame_gap_gl4es_family_init(RENDERER_NAME_NGGL4ES);
+-        s_done = 1;
++        s_done = ame_gap_gl4es_family_init(RENDERER_NAME_NGGL4ES);
+     } else if (strcmp(r, RENDERER_NAME_VGPU) == 0) {
+         // VGPU 自带惰性装载器（pack/load_all）与构造器，无需宿主显式 initialize。
+         NSLog(@"[RENDERER-GAP] VGPU selected: lazy loader handles GL init (no host initialize_gl4es)");

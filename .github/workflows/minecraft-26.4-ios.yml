@@ -1,16 +1,13 @@
-name: Air v9 iOS compatibility
+name: Air source-review iOS validation
 
 on:
-  push:
-    branches: [air-v9]
-    paths: ['.github/workflows/minecraft-26.4-ios.yml', 'compatibility/**', 'mobile-controls/**', 'maintenance/**', 'tooling/v9/**']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: air-v9-ios
+  group: air-source-review-ios
   cancel-in-progress: true
 
 jobs:
@@ -36,6 +33,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Test IPA structure policy
+        run: python3 tooling/review/test-ipa-layout.py
 
       - name: Check out pinned Amethyst/Air source
         uses: actions/checkout@v4
@@ -226,6 +226,16 @@ jobs:
             -o "$testdir/jna-5.13.0.jar"
           python3 ../tooling/v9/jna/test_game_launch.py . "$testdir/jna-5.13.0.jar"
 
+      - name: Apply and test the source-review fixes
+        working-directory: air-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ../tooling/review/apply-source-review.sh
+          export JAVA_HOME="$AIR_TEST_JAVA_HOME"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash ../tooling/review/test-source-review.sh
+
       - name: Stage verified MoltenVK 1.4.2 for iOS
         shell: bash
         run: |
@@ -289,16 +299,16 @@ jobs:
           mkdir -p output
           python3 - <<'PY'
           from pathlib import Path
-          import hashlib, io, json, os, plistlib, shutil, subprocess, tempfile, zipfile
+          import hashlib, io, json, os, plistlib, runpy, shutil, subprocess, tempfile, zipfile
 
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-v9.ipa")
+          artifact = Path("output/Air-source-review.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
-              files = ipa.namelist()
-              plist_path, = [p for p in files if p.startswith("Payload/") and p.count("/") == 2 and p.endswith("/Info.plist")]
+              validate_layout = runpy.run_path("tooling/review/check-ipa-layout.py")["validate_ipa_layout"]
+              plist_path = validate_layout(ipa)
               metadata = plistlib.loads(ipa.read(plist_path))
               bundle_id = metadata["CFBundleIdentifier"]
               if bundle_id != "com.air-devs.air":
@@ -344,9 +354,6 @@ jobs:
                   if jna_archs != ["arm64"] or "platform IOS" not in " ".join(jna_platform.split()):
                       raise SystemExit("Packaged JNA is not device iOS ARM64")
                   subprocess.run(["codesign", "--verify", "--strict", str(dylib)], check=True)
-              for name in ("libSDL3.dylib", "libshaderc.dylib", "patchjna_agent.jar"):
-                  if not any(item.endswith("/" + name) for item in files):
-                      raise SystemExit(f"Missing package component: {name}")
               for preset in ("crosshair-joystick-v1.json", "crosshair-dpad-v1.json"):
                   path = plist_path.rsplit("/", 1)[0] + "/controlmap/" + preset
                   expected = Path("air-src/Natives/resources/controlmap", preset).read_bytes()
@@ -368,16 +375,25 @@ jobs:
               "maintenance_patch_sha256": hashlib.sha256(Path("maintenance/issue-fixes-v2.patch").read_bytes()).hexdigest(),
               "download_ui_patch_sha256": hashlib.sha256(Path("maintenance/download-ui-v3.patch").read_bytes()).hexdigest(),
               "mobile_patch_sha256": hashlib.sha256(Path("mobile-controls/mobile-v1.patch").read_bytes()).hexdigest(),
+              "recipe_input_sha256": {
+                  str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                  for path in sorted([Path(".github/workflows/minecraft-26.4-ios.yml"),
+                                      Path("tooling/build-ios-jna.sh"), Path("tooling/DesktopMenuGuard.java"),
+                                      Path("mobile-controls/mobile-v1.patch"),
+                                      *Path("maintenance").glob("*.patch"), *Path("tooling/v8").glob("*"),
+                                      *Path("tooling/v9").rglob("*"), *Path("tooling/review").rglob("*")])
+                  if path.is_file() and "__pycache__" not in path.parts
+              },
               "run_id": os.environ["GITHUB_RUN_ID"], "sha256": digest,
               "verified": "built and inspected; no iPhone gameplay test"
           }, indent=2) + "\n")
           PY
-          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v9.ipa
+          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-source-review.ipa
 
       - name: Upload IPA and provenance
         uses: actions/upload-artifact@v4
         with:
-          name: air-v9-ios-${{ matrix.label }}
+          name: air-source-review-ios-${{ matrix.label }}
           path: output/
           if-no-files-found: error
           compression-level: 0
