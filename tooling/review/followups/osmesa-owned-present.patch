@@ -1,0 +1,143 @@
+--- a/Natives/ctxbridges/osm_bridge.m
++++ b/Natives/ctxbridges/osm_bridge.m
+@@ -2,6 +2,9 @@
+ #import "SurfaceViewController.h"
+ 
+ #include <dlfcn.h>
++#include <limits.h>
++#include <stdatomic.h>
++#include <stdint.h>
+ #include "environ.h"
+ #include "utils.h"
+ 
+@@ -42,24 +45,52 @@
+     return render_window;
+ }
+ 
+-void osm_apply_current_ll() {
+-    if (currentBundle->osm.width == windowWidth && currentBundle->osm.height == windowHeight) {
+-        return;
++// RGBA8 row stride and snapshot length. The CFData length must fit CFIndex too.
++static bool osm_frame_layout(uint32_t width, uint32_t height,
++                             size_t *row_bytes, size_t *byte_count) {
++    if (!width || !height || SIZE_MAX / width < 4) return false;
++    size_t stride = (size_t)width * 4;
++    if ((size_t)LONG_MAX / stride < height) return false;
++    *row_bytes = stride;
++    *byte_count = stride * height;
++    return true;
++}
++
++static bool osm_apply_current_ll(void) {
++    if (!currentBundle) return false;
++    osm_render_window_t *bundle = &currentBundle->osm;
++    const int width = windowWidth;
++    const int height = windowHeight;
++    if (width <= 0 || height <= 0) return false;
++    if (bundle->buffer && bundle->width == (uint32_t)width &&
++        bundle->height == (uint32_t)height) {
++        return true;
+     }
+ 
+-    currentBundle->osm.width = windowWidth;
+-    currentBundle->osm.height = windowHeight;
+-    currentBundle->osm.buffer = reallocf(currentBundle->osm.buffer, windowWidth * windowHeight * 4);
++    size_t stride, bytes;
++    if (!osm_frame_layout((uint32_t)width, (uint32_t)height, &stride, &bytes)) return false;
+ 
+-    handle.OSMesaMakeCurrent(currentBundle->osm.context, currentBundle->osm.buffer, GL_UNSIGNED_BYTE, currentBundle->osm.width, currentBundle->osm.height);
+-    handle.OSMesaPixelStore(OSMESA_ROW_LENGTH, currentBundle->osm.width);
++    // Keep the bound drawable alive until the replacement binds successfully.
++    void *buffer = calloc(1, bytes);
++    if (!buffer) return false;
++    if (!handle.OSMesaMakeCurrent(bundle->context, buffer, GL_UNSIGNED_BYTE, width, height)) {
++        free(buffer);
++        return false;
++    }
++    free(bundle->buffer);
++    bundle->buffer = buffer;
++    bundle->width = (uint32_t)width;
++    bundle->height = (uint32_t)height;
++    handle.OSMesaPixelStore(OSMESA_ROW_LENGTH, width);
+     handle.OSMesaPixelStore(OSMESA_Y_UP, 0);
++    return true;
+ }
+ 
+ void osm_make_current(osm_render_window_t* bundle) {
+     if(!bundle) {
++        if (!currentBundle) return;
+         free(currentBundle->osm.buffer);
+-        CGColorSpaceRelease(currentBundle->osm.color_space);
++        if (currentBundle->osm.color_space) CGColorSpaceRelease(currentBundle->osm.color_space);
+         currentBundle->osm.buffer = NULL;
+         currentBundle->osm.color_space = NULL;
+         currentBundle->osm.width = currentBundle->osm.height = 0;
+@@ -69,21 +100,58 @@
+         return;
+     }
+ 
++    basic_render_window_t *previous = currentBundle;
+     currentBundle = (basic_render_window_t *)bundle;
+-    currentBundle->osm.color_space = CGColorSpaceCreateDeviceRGB();
+-    osm_apply_current_ll();
++    if (!osm_apply_current_ll()) {
++        currentBundle = previous;
++        return;
++    }
++    if (!bundle->color_space) bundle->color_space = CGColorSpaceCreateDeviceRGB();
++}
++
++// At most one async main-queue presentation may be outstanding. Mesa can keep
++// rendering into its own buffer while the independent image is retained by CA.
++static atomic_flag osm_present_pending = ATOMIC_FLAG_INIT;
++
++static void osm_finish_presentation(void) {
++    atomic_flag_clear(&osm_present_pending);
++}
++
++static CGImageRef osm_prepare_presentation(const osm_render_window_t *bundle) {
++    const uint32_t width = bundle->width;
++    const uint32_t height = bundle->height;
++    size_t row_bytes, byte_count;
++    if (!bundle->buffer || !bundle->color_space ||
++        !osm_frame_layout(width, height, &row_bytes, &byte_count)) return NULL;
++    if (atomic_flag_test_and_set(&osm_present_pending)) return NULL;
++
++    // CFDataCreate copies; provider and image retain that owned data. Neither the
++    // main-queue block nor CALayer references the reusable Mesa drawable bytes.
++    CGImageRef image = NULL;
++    CFDataRef pixels = CFDataCreate(kCFAllocatorDefault, bundle->buffer, (CFIndex)byte_count);
++    if (pixels) {
++        CGDataProviderRef provider = CGDataProviderCreateWithCFData(pixels);
++        CFRelease(pixels);
++        if (provider) {
++            image = CGImageCreate(width, height, 8, 32, row_bytes, bundle->color_space,
++                                  kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault, provider,
++                                  NULL, FALSE, kCGRenderingIntentDefault);
++            CGDataProviderRelease(provider);
++        }
++    }
++    if (!image) osm_finish_presentation();
++    return image;
+ }
+ 
+ void osm_swap_buffers() {
+-    osm_apply_current_ll();
+-    handle.glFinish(); // this will force osmesa to write the last rendered image into the buffer
+-    osm_render_window_t bundle = currentBundle->osm;
++    if (!osm_apply_current_ll()) return;
++    handle.glFinish(); // OSMesa must have written the rendered pixels before we copy.
++    CGImageRef image = osm_prepare_presentation(&currentBundle->osm);
++    if (!image) return;
+     dispatch_async(dispatch_get_main_queue(), ^{
+-    CGDataProviderRef bitmapProvider = CGDataProviderCreateWithData(NULL, bundle.buffer, windowWidth * windowHeight * 4, NULL);
+-    CGImageRef bitmap = CGImageCreate(windowWidth, windowHeight, 8, 32, 4 * windowWidth, bundle.color_space, kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault, bitmapProvider, NULL, FALSE, kCGRenderingIntentDefault);
+-    SurfaceViewController.surface.layer.contents = (__bridge id)bitmap;
+-    CGImageRelease(bitmap);
+-    CGDataProviderRelease(bitmapProvider);
++        SurfaceViewController.surface.layer.contents = (__bridge id)image;
++        CGImageRelease(image);
++        osm_finish_presentation();
+     });
+ }
+ 

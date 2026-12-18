@@ -7,8 +7,10 @@ python3 "$tooling/native/verify.py" .
 if [[ "$(uname -s)" == "Linux" ]]; then
     # Allocation-failure fixture uses the GNU --wrap linker facility.
     python3 "$tooling/graphics/test-graphics-audit.py" .
+    python3 "$tooling/followups/test-osmesa-owned-present.py" .
 fi
 python3 "$tooling/input/test_input_lifecycle.py" .
+python3 "$tooling/followups/test_text_delivery.py" .
 python3 "$tooling/input/test_session_resume.py" .
 python3 scripts/mobile_controls/test_shift_click.py .
 python3 scripts/mobile_controls/test_air_touch_cancel.py Natives/SurfaceViewController.m

@@ -48,3 +48,22 @@ pinned runtime inputs; and remaining UIKit accessibility, localization and
 behavioral tests. Current Vulkan HUD output can count display refresh ticks
 rather than true game frame presents. A displayed FPS alone is not evidence
 of measured rendering performance.
+
+## Follow-up: text input, software frame lifetime, and profile paths
+
+- [Text delivery](source-review/TEXT-DELIVERY-AUDIT.md): repeated equal keystrokes
+  are no longer discarded by a timer, and nested callbacks for one edit are
+  coalesced. The compiled host replay passed 17 checks. Real iPhone keyboards,
+  composition and dictation are still unverified.
+- OSMesa presentation queues one owned frame with captured dimensions rather
+  than borrowing the mutable render buffer. Host mocks passed resize, stale
+  queue, allocation failure and lifetime checks. This adds one RGBA copy per
+  accepted frame; on-device cost and behavior are unmeasured. This does not
+  change the raw Vulkan presentation path.
+- Launch now uses the same game path resolver as the launcher menus. Pack
+  managers use the saved profile key while a rename is only a draft. The
+  existing profile and pack source checks passed; old on-device containers
+  and real menu navigation still need verification.
+- Independent read-only review identified additional world-import,
+  migration, profile fallback and Vulkan concerns. Those are not claimed
+  closed by these changes.

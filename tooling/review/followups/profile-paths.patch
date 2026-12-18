@@ -1,0 +1,27 @@
+--- a/Natives/JavaLauncher.m
++++ b/Natives/JavaLauncher.m
+@@ -1656,10 +1656,8 @@
+             viConcreteId = (NSString *)launchTarget;
+         }
+         NSString *viGameDirSub = amePCLVersionGameDirSubpath(PLProfiles.current.selectedProfile, viConcreteId);
+-        gameDir = [NSString stringWithFormat:@"%s/instances/%@/%@",
+-            getenv("POJAV_HOME"), getPrefObject(@"general.game_directory"),
+-            viGameDirSub]
+-            .stringByStandardizingPath;
++        // Match the root and absolute-directory semantics used by the launcher menus.
++        gameDir = amePCLVersionGameDirAbsolute(PLProfiles.current.selectedProfile, viConcreteId);
+         NSLog(@"[VER-ISOLATE-PCL] gameDir=%@ (版本隔离=%@, 约束版本 id=%@)",
+               gameDir, [viGameDirSub isEqualToString:@"."] ? @"关" : @"开", viConcreteId ?: @"(nil)");
+ 
+--- a/Natives/ProfileSettingsViewController.m
++++ b/Natives/ProfileSettingsViewController.m
+@@ -1341,7 +1341,8 @@
+ }
+ 
+ - (NSString *)currentProfileName {
+-    return self.profile[@"name"] ?: self.profileName;
++    // Menus look up the saved profile; the edited display name is not a key until Done.
++    return self.originalName ?: self.profileName;
+ }
+ 
+ #pragma mark - Table View Delegate

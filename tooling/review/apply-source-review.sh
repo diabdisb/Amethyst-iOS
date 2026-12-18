@@ -9,7 +9,8 @@ for patch in \
     graphics/graphics-context-tls.patch graphics/virgl-egl-types.patch graphics/gl4es-init-retry.patch \
     native/native-data.patch packs/legacy-pack-safety.patch \
     mods/legacy-mod-updater.patch mods/mod-metadata.patch input/input-lifecycle.patch \
-    java/java-runtime-account.patch packs/pack-export-identity.patch; do
+    java/java-runtime-account.patch packs/pack-export-identity.patch \
+    followups/profile-paths.patch followups/text-delivery.patch followups/osmesa-owned-present.patch; do
     git apply --check "$tooling/$patch"
     git apply "$tooling/$patch"
 done
