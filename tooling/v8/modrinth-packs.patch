@@ -1,0 +1,531 @@
+diff --git a/Natives/installer/modpack/AirModrinthPackFile.h b/Natives/installer/modpack/AirModrinthPackFile.h
+new file mode 100644
+--- /dev/null
++++ b/Natives/installer/modpack/AirModrinthPackFile.h
+@@ -0,0 +1,21 @@
++#pragma once
++#import <Foundation/Foundation.h>
++
++// A release may include a server ZIP, artwork, or other attachments alongside
++// its client pack. The API's primary flag is not an array-order guarantee.
++static inline NSDictionary *AirModrinthPackFile(id files) {
++    if (![files isKindOfClass:NSArray.class]) return nil;
++    NSDictionary *first = nil;
++    for (id file in files) {
++        if (![file isKindOfClass:NSDictionary.class]) continue;
++        NSString *name = file[@"filename"];
++        NSString *link = file[@"url"];
++        if (![name isKindOfClass:NSString.class] || ![name.pathExtension.lowercaseString isEqualToString:@"mrpack"] ||
++            ![link isKindOfClass:NSString.class]) continue;
++        NSURL *url = [NSURL URLWithString:link];
++        if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length) continue;
++        if ([file[@"primary"] isKindOfClass:NSNumber.class] && [file[@"primary"] boolValue]) return file;
++        if (!first) first = file;
++    }
++    return first;
++}
+diff --git a/Natives/installer/modpack/ModrinthAPI.m b/Natives/installer/modpack/ModrinthAPI.m
+--- a/Natives/installer/modpack/ModrinthAPI.m
++++ b/Natives/installer/modpack/ModrinthAPI.m
+@@ -1,5 +1,6 @@
+ #import "utils.h"
+ #import "ModrinthAPI.h"
++#import "AirModrinthPackFile.h"
+ #import "PLMirrorCenter.h"
+ 
+ /// 经 PLMirrorCenter 按资源下载（AssetDownload）策略应用镜像
+@@ -229,7 +230,9 @@
+     for (NSDictionary *version in response) {
+         NSArray *files = version[@"files"];
+         if (![files isKindOfClass:[NSArray class]] || files.count == 0) continue;
+-        NSDictionary *file = files.firstObject;
++        BOOL pack = [item[@"isModpack"] boolValue] || [item[@"projectType"] isEqual:@"modpack"];
++        NSDictionary *file = pack ? AirModrinthPackFile(files) : files.firstObject;
++        if (![file isKindOfClass:NSDictionary.class]) continue;
+ 
+         [names addObject:version[@"name"] ?: @"Unknown"];
+         NSArray *gameVersions = version[@"game_versions"];
+@@ -312,7 +315,9 @@
+         for (NSDictionary *version in jsonResult) {
+             NSArray *files = version[@"files"];
+             if (![files isKindOfClass:[NSArray class]] || files.count == 0) continue;
+-            NSDictionary *file = files.firstObject;
++            BOOL pack = [item[@"isModpack"] boolValue] || [item[@"projectType"] isEqual:@"modpack"];
++            NSDictionary *file = pack ? AirModrinthPackFile(files) : files.firstObject;
++            if (![file isKindOfClass:NSDictionary.class]) continue;
+ 
+             [names addObject:version[@"name"] ?: @"Unknown"];
+             NSArray *gameVersions = version[@"game_versions"];
+@@ -360,10 +365,10 @@
+ }
+ 
+ - (NSArray<NSString *> *)preferredFileExtensionsForProjectType:(NSString *)projectType {
++    if ([projectType isEqualToString:@"modpack"]) return @[@"mrpack"];
+     if ([projectType isEqualToString:@"shader"] ||
+         [projectType isEqualToString:@"resourcepack"] ||
+         [projectType isEqualToString:@"datapack"] ||
+-        [projectType isEqualToString:@"modpack"] ||
+         [projectType isEqualToString:@"world"]) {
+         return @[@"zip"];
+     }
+@@ -419,7 +424,9 @@
+     }
+     [facetString appendString:@"]"];
+     
+-    NSString *encodedQuery = [query stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
++    NSMutableCharacterSet *queryValueChars = [NSCharacterSet.URLQueryAllowedCharacterSet mutableCopy];
++    [queryValueChars removeCharactersInString:@"&=+#"];
++    NSString *encodedQuery = [query stringByAddingPercentEncodingWithAllowedCharacters:queryValueChars];
+     NSString *encodedFacets = [facetString stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+     NSString *index = query.length > 0 ? @"relevance" : @"follows";
+     // ★ [MODSRC-LIST] 路径+查询串（不含 baseURL），交由候选链逐个拼接官方/镜像基址。
+@@ -443,7 +450,7 @@
+         modData[@"author"] = item[@"author"] ?: @"Unknown";
+         modData[@"downloads"] = item[@"downloads"] ?: @0;
+         modData[@"likes"] = item[@"follows"] ?: @0;
+-        modData[@"imageUrl"] = item[@"icon_url"] ?: @"";
++        modData[@"imageUrl"] = [item[@"icon_url"] isKindOfClass:NSString.class] ? item[@"icon_url"] : @"";
+         modData[@"categories"] = item[@"categories"] ?: @[];
+         modData[@"lastUpdated"] = item[@"date_modified"] ?: @"";
+         return modData;
+diff --git a/Natives/DownloadViewController.m b/Natives/DownloadViewController.m
+--- a/Natives/DownloadViewController.m
++++ b/Natives/DownloadViewController.m
+@@ -44,6 +44,9 @@
+ #import "installer/ModpackInstallViewController.h"
+ #import "ModpackImportViewController.h"
+ #import "ModpackImportService.h"
++#import "PLDownloadClient.h"
++#import "PLMirrorCenter.h"
++#import "installer/modpack/AirModrinthPackFile.h"
+ #import "ModpackExportService.h"
+ #import "installer/CurseForgeAPIKeyViewController.h"
+ #import "UZKArchive.h"
+@@ -514,6 +517,8 @@
+ @property (nonatomic, assign) NSInteger currentModpackOffset;
+ @property (nonatomic, assign) BOOL hasMoreModpacks;
+ @property (nonatomic, assign) BOOL isLoadingModpacks;
++@property (nonatomic, assign) NSUInteger modpackListGeneration;
++@property (nonatomic, copy) NSString *modpackGameVersion; // nil: all games, independent of the active instance
+ @property (nonatomic, strong) NSString *modpackSearchQuery;
+ 
+ // 资源包相关属性
+@@ -1623,7 +1628,6 @@
+     } else if (index == 5) {
+         self.searchBar.placeholder = localize(@"i18n_str_169", nil);
+         [self updateSourceSwitchButtonsForType:@"modpack"];
+-        [self autoApplyProfileFiltersIfNeeded];
+         if (self.modpackList.count == 0) {
+             [self loadModpackList];
+         }
+@@ -1825,8 +1829,9 @@
+ /// 更新侧边栏各筛选项的当前值显示
+ - (void)updateSidebarFilterValues {
+     // 游戏版本
+-    if (self.currentGameVersion.length > 0) {
+-        self.sidebarVersionValueLabel.text = self.currentGameVersion;
++    NSString *visibleVersion = self.tabSegment.selectedSegmentIndex == 5 ? self.modpackGameVersion : self.currentGameVersion;
++    if (visibleVersion.length > 0) {
++        self.sidebarVersionValueLabel.text = visibleVersion;
+     } else {
+         self.sidebarVersionValueLabel.text = localize(@"i18n_str_2032", nil);
+     }
+@@ -2156,10 +2161,16 @@
+ 
+ #pragma mark - Modpack Search & Loading
+ 
+-- (void)refreshModpackList {
++- (void)resetModpackResults {
++    self.modpackListGeneration++;
++    self.isLoadingModpacks = NO;
+     self.currentModpackOffset = 0;
+     self.hasMoreModpacks = YES;
+     [self.modpackList removeAllObjects];
++}
++
++- (void)refreshModpackList {
++    [self resetModpackResults];
+     [self.modpackTableView reloadData];
+     [self loadModpackList];
+ }
+@@ -2180,16 +2191,17 @@
+     if (self.modpackSearchQuery.length > 0) {
+         filters[@"query"] = self.modpackSearchQuery;
+     }
+-    if (self.currentGameVersion.length > 0) {
+-        filters[@"version"] = self.currentGameVersion;
++    if (self.modpackGameVersion.length > 0) {
++        filters[@"version"] = self.modpackGameVersion;
+     }
+     
+     __weak typeof(self) weakSelf = self;
+     id api = [self currentAPIForTabType:@"modpack"];
++    NSUInteger generation = self.modpackListGeneration;
+     [api searchModWithFilters:filters completion:^(NSArray * _Nullable results, NSError * _Nullable error) {
+         dispatch_async(dispatch_get_main_queue(), ^{
+             __strong typeof(weakSelf) strongSelf = weakSelf;
+-            if (!strongSelf) return;
++            if (!strongSelf || generation != strongSelf.modpackListGeneration) return;
+             [strongSelf.loadingIndicator stopAnimating];
+             [strongSelf.modpackTableView.refreshControl endRefreshing];
+             strongSelf.isLoadingModpacks = NO;
+@@ -2210,7 +2222,7 @@
+                 strongSelf.emptyLabel.hidden = (strongSelf.modpackList.count > 0);
+                 if (strongSelf.modpackList.count == 0) {
+                     // ★ [MODSRC-GAMEVER] 有激活筛选时显示「筛选无结果」，否则「暂无」
+-                    strongSelf.emptyLabel.text = localize([strongSelf hasActiveListFilter] ? @"resman.download.filter_empty" : @"i18n_str_182", nil);
++                    strongSelf.emptyLabel.text = localize((strongSelf.modpackSearchQuery.length || strongSelf.modpackGameVersion.length) ? @"resman.download.filter_empty" : @"i18n_str_182", nil);
+                     strongSelf.emptyLabel.hidden = NO;
+                 }
+             } else if (error) {
+@@ -2222,11 +2234,7 @@
+ 
+ - (void)searchModpacks:(NSString *)query {
+     self.modpackSearchQuery = query;
+-    self.currentModpackOffset = 0;
+-    self.hasMoreModpacks = YES;
+-    [self.modpackList removeAllObjects];
+-    [self.modpackTableView reloadData];
+-    [self loadModpackList];
++    [self refreshModpackList];
+ }
+ 
+ #pragma mark - Resourcepack Search & Loading
+@@ -2516,7 +2524,8 @@
+         [alert addAction:[UIAlertAction actionWithTitle:localize(@"i18n_str_163", nil)
+                                                   style:UIAlertActionStyleDestructive
+                                                 handler:^(UIAlertAction * _Nonnull action) {
+-            self.currentGameVersion = nil;
++            self.modpackGameVersion = nil;
++            [self updateSidebarFilterValues];
+             [self refreshModpackList];
+         }]];
+     } else if (tabIndex == 6) {
+@@ -2575,7 +2584,7 @@
+             NSString *versionId = version[@"id"];
+             if (![versionId isKindOfClass:[NSString class]] || versionId.length == 0) continue;
+             // 跳过过于旧的版本（1.8 之前的版本 mod 支持极少）
+-            if ([versionId hasPrefix:@"1."] == NO) continue;
++            if (self.tabSegment.selectedSegmentIndex != 5 && ![versionId hasPrefix:@"1."]) continue;
+             // 跳过已经在列表中的（避免 profileMcVersion 重复）
+             if ([versions containsObject:versionId]) continue;
+             [versions addObject:versionId];
+@@ -2597,6 +2606,12 @@
+         [alert addAction:[UIAlertAction actionWithTitle:version
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction * _Nonnull action) {
++            if (self.tabSegment.selectedSegmentIndex == 5) {
++                self.modpackGameVersion = [version isEqual:localize(@"i18n_str_2032", nil)] ? nil : version;
++                [self updateSidebarFilterValues];
++                [self refreshModpackList];
++                return;
++            }
+             if ([version isEqualToString:localize(@"i18n_str_2032", nil)]) {  // ★ [AUDIT-FIX]
+                 self.currentGameVersion = nil;
+             } else {
+@@ -2745,6 +2760,14 @@
+ }
+ 
+ - (void)resetFilters {
++    if (self.tabSegment.selectedSegmentIndex == 5) {
++        self.modpackGameVersion = nil;
++        self.modpackSearchQuery = nil;
++        self.searchBar.text = nil;
++        [self updateSidebarFilterValues];
++        [self refreshModpackList];
++        return;
++    }
+     self.currentGameVersion = nil;
+     self.currentModLoader = nil;
+     self.currentSortField = @"follows";
+@@ -2790,8 +2813,7 @@
+         [self.datapackList removeAllObjects];
+     } else if (tabIndex == 5) {
+         targetTable = self.modpackTableView;
+-        self.currentModpackOffset = 0;
+-        [self.modpackList removeAllObjects];
++        [self resetModpackResults];
+     } else if (tabIndex == 6) {
+         targetTable = self.worldTableView;
+         self.currentWorldOffset = 0;
+@@ -4791,6 +4813,8 @@
+ 
+ #pragma mark - Modpack Installation
+ 
++static NSString *PLSha1FromPrimaryFile(NSDictionary *primaryFile);
++
+ - (void)openImportModpackView {
+     // 修复: 改为 push 到中间内容区，与其他下载子流程一致，不再 FormSheet 弹窗
+     ModpackImportViewController *importVC = [[ModpackImportViewController alloc] init];
+@@ -4814,10 +4838,10 @@
+     versionVC.delegate = self;
+     versionVC.title = modItem.displayName;
+     // 修复（来源丢失）：沿用 modpack 搜索时的 API 来源，避免拿 CurseForge 数字 ID 请求 Modrinth
+-    versionVC.apiSource = [self apiSourceForType:@"modpack"];
++    versionVC.apiSource = [modpack[@"apiSource"] integerValue] ?: [self apiSourceForType:@"modpack"];
+     // FCL 风格：传入当前 profile 的偏好版本和加载器，自动选中匹配 chip 并置顶
+-    versionVC.preferredGameVersion = [self currentProfileMinecraftVersion];
+-    versionVC.preferredLoader = [self currentProfileLoader];
++    versionVC.preferredGameVersion = self.modpackGameVersion;
++    // Packs install a new instance and declare their own loader.
+ 
+     // 标记当前为整合包下载类型，版本选择回调时走整合包安装流程（而非 Mod 下载流程）
+     self.pendingDownloadType = @"modpack";
+@@ -4828,78 +4852,55 @@
+ }
+ 
+ - (void)startModpackInstallation:(ModVersion *)version modpack:(NSDictionary *)modpack {
+-    NSString *downloadURL = version.primaryFile[@"url"];
+-    if (!downloadURL) {
++    BOOL modrinth = version.apiSource != 2;
++    NSDictionary *file = modrinth ? AirModrinthPackFile(version.rawDictionary[@"files"]) : version.primaryFile;
++    NSString *link = file[@"url"];
++    NSURL *url = [link isKindOfClass:NSString.class] ? [NSURL URLWithString:link] : nil;
++    if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length) {
+         [self showError:localize(@"i18n_str_254", nil)];
+         return;
+     }
+-
+-    // redesign-download-ui Phase 3 Task 3.2：删除私有 InstallerProgressViewController，
+-    // 改为注册 Modpack 任务 + PLTaskStagesModpack() 6 阶段 + autoPresentDetail
+-    // 自动弹出统一进度页（PLTaskProgressViewController）。
+-    // 阶段映射：0=解析整合包(含 zip 下载) 1=解压文件(parse 内部完成)
+-    //           2=下载依赖文件(导入 p<0.3) 3=安装加载器(0.3-0.7) 4=下载游戏文件(原版预装) 5=完成配置(0.7-1.0)
+-    NSURL *url = [NSURL URLWithString:downloadURL];
++    NSString *sha1 = PLSha1FromPrimaryFile(file);
++    if (modrinth && sha1.length != 40) {
++        [self showError:localize(@"i18n_str_532", nil)];
++        return;
++    }
++    // Both formats are ZIP containers. A UUID avoids writing untrusted project names to disk.
++    NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
++        [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"zip"]];
++    PLDownloadRequest *request = [PLDownloadRequest new];
++    request.candidateURLs = [PLMirrorCenter candidateURLsForOriginalURL:url resourceType:PLMirrorResourceTypeAssetDownload];
++    request.expectedSHA1 = sha1;
++    request.allowZipFallbackCheck = YES;
++    request.destinationPath = tempPath;
+     NSString *downloadSource = getPrefObject(@"general.download_source") ?: @"official";
+-    __block DownloadTaskItem *taskItem = nil;
+-
+-    // 关键修复（参照 FCL/ZL2 整合包下载容错）：原实现单次下载无重试，
+-    // 网络偶发抖动或镜像源 5xx 会导致整个整合包下载失败。改为最多 3 次重试。
+-    __block NSInteger downloadAttempt = 0;
+-    __block NSURL *downloadLocation = nil;
+-    __block NSError *downloadError = nil;
+-    __weak typeof(self) weakSelf = self;
+-
+-    void (^attemptDownload)(void) = ^{
+-        __strong typeof(weakSelf) strongSelf = weakSelf;
+-        if (!strongSelf) return;
+-        downloadAttempt++;
+-        NSLog(@"[ModpackDownload] Modpack download attempt %ld: %@", (long)downloadAttempt, downloadURL);
+-        NSURLSessionDownloadTask *task = [[NSURLSession sharedSession] downloadTaskWithURL:url completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
++    DownloadTaskManager *manager = [DownloadTaskManager sharedManager];
++    DownloadTaskItem *taskItem = [manager registerTaskWithResourceType:DownloadTaskResourceTypeModpack
++                                                          resourceName:modpack[@"title"] ?: @"modpack"
++                                                           displayName:modpack[@"title"] ?: localize(@"i18n_str_118", nil)
++                                                        downloadSource:downloadSource rawTask:nil supportsResume:YES
++                                                               iconURL:modpack[@"imageUrl"]];
++    request.taskIdentifier = taskItem.taskId;
++    [manager setTaskWithId:taskItem.taskId stages:PLTaskStagesModpack()];
++    [manager updateTaskWithId:taskItem.taskId stageAtIndex:0 status:PLTaskStageStatusRunning];
++    [manager updateTaskWithId:taskItem.taskId stageAtIndex:0 progress:-1 message:localize(@"i18n_str_260", nil)];
++    taskItem.autoPresentDetail = YES;
++
++    // The shared client claims NSURLSession's short-lived URL synchronously,
++    // handles non-2xx/retries and validates the bytes before publishing tempPath.
++    PLDownloadOperation *operation = [[PLDownloadClient sharedClient] startRequest:request progress:nil speed:nil
++        completion:^(BOOL success, NSError *error) {
+             dispatch_async(dispatch_get_main_queue(), ^{
+-                __strong typeof(weakSelf) strongSelf2 = weakSelf;
+-                if (!strongSelf2) return;
+-                if (error || !location) {
+-                    downloadError = error ?: [NSError errorWithDomain:@"DownloadError" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Download returned empty data"}];
+-                    NSLog(@"[ModpackDownload] Attempt %ld failed: %@", (long)downloadAttempt, downloadError.localizedDescription);
+-                    if (downloadAttempt < 3) {
+-                        // 间隔 1.5s 后重试，避免连续请求触发限流
+-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+-                            attemptDownload();
+-                        });
+-                    } else {
+-                        [[DownloadTaskManager sharedManager] updateTaskWithId:taskItem.taskId
+-                                                              stageAtIndex:0
+-                                                                  status:PLTaskStageStatusFailed];
+-                        [[DownloadTaskManager sharedManager] setTaskWithId:taskItem.taskId completedWithError:downloadError];
+-                        [strongSelf2 showError:[NSString stringWithFormat:@"Modpack download failed (retried %ld times): %@", (long)downloadAttempt, downloadError.localizedDescription ?: @"Unknown error"]];
+-                    }
++                if (taskItem.state == DownloadTaskStateCancelled) {
++                    [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
+                     return;
+                 }
+-                downloadLocation = location;
+-                downloadError = nil;
+-
+-                // 移动到临时文件
+-                NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%@.mrpack", modpack[@"id"] ?: @"modpack", [[NSUUID UUID] UUIDString]]];
+-                [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
+-                NSError *moveError = nil;
+-                [[NSFileManager defaultManager] moveItemAtPath:downloadLocation.path toPath:tempPath error:&moveError];
+-                if (moveError) {
+-                    if (downloadAttempt < 3) {
+-                        NSLog(@"[ModpackDownload] File move failed, retrying: %@", moveError.localizedDescription);
+-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+-                            attemptDownload();
+-                        });
+-                        return;
+-                    }
+-                    [[DownloadTaskManager sharedManager] updateTaskWithId:taskItem.taskId
+-                                                              stageAtIndex:0
+-                                                                  status:PLTaskStageStatusFailed];
+-                    [[DownloadTaskManager sharedManager] setTaskWithId:taskItem.taskId completedWithError:moveError];
+-                    [strongSelf2 showError:moveError.localizedDescription];
++                if (!success) {
++                    [manager updateTaskWithId:taskItem.taskId stageAtIndex:0 status:PLTaskStageStatusFailed];
++                    [manager setTaskWithId:taskItem.taskId completedWithError:error];
++                    [self showError:error.localizedDescription ?: localize(@"i18n_str_256", nil)];
+                     return;
+                 }
+-
+                 // zip 下载完成 → 进入解析阶段（任务整体保持 Downloading，导入完成才标记 Completed）
+                 [[DownloadTaskManager sharedManager] updateTaskWithId:taskItem.taskId
+                                                           stageAtIndex:0
+@@ -4909,7 +4910,13 @@
+             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                 NSError *parseError = nil;
+                 NSDictionary *modpackInfo = [importService parseModpackAtURL:[NSURL fileURLWithPath:tempPath] error:&parseError];
++                if (modrinth && modpackInfo && ![modpackInfo[@"format"] isEqual:@"modrinth"]) {
++                    parseError = [NSError errorWithDomain:@"ModpackImportError" code:1004
++                                                 userInfo:@{NSLocalizedDescriptionKey: localize(@"i18n_str_532", nil)}];
++                    modpackInfo = nil;
++                }
+                 if (!modpackInfo) {
++                    [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
+                     dispatch_async(dispatch_get_main_queue(), ^{
+                         [[DownloadTaskManager sharedManager] updateTaskWithId:taskItem.taskId
+                                                                   stageAtIndex:0
+@@ -4957,6 +4964,7 @@
+                             __strong typeof(weakSelf) strongSelf = weakSelf;
+                             if (!strongSelf) return;
+                             if (!vanillaSuccess) {
++                                [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
+                                 dispatch_async(dispatch_get_main_queue(), ^{
+                                     [[DownloadTaskManager sharedManager] updateTaskWithId:taskItem.taskId
+                                                                               stageAtIndex:4
+@@ -5005,33 +5013,8 @@
+         });
+     }];
+ 
+-        // 注册到下载任务管理器（每次重试均重新注册，taskId 不变因为 taskItem 是外层 __block）
+-        if (!taskItem) {
+-            taskItem = [[DownloadTaskManager sharedManager]
+-                registerTaskWithResourceType:DownloadTaskResourceTypeModpack
+-                                resourceName:modpack[@"title"] ?: @"modpack"
+-                                 displayName:modpack[@"title"] ?: localize(@"i18n_str_118", nil)
+-                              downloadSource:downloadSource
+-                                     rawTask:task
+-                              supportsResume:YES
+-                                     iconURL:modpack[@"imageUrl"]];
+-            [[DownloadTaskManager sharedManager] setTaskWithId:taskItem.taskId stages:PLTaskStagesModpack()];
+-            [[DownloadTaskManager sharedManager] updateTaskWithId:taskItem.taskId
+-                                                      stageAtIndex:0
+-                                                          status:PLTaskStageStatusRunning];
+-            [[DownloadTaskManager sharedManager] updateTaskWithId:taskItem.taskId
+-                                                      stageAtIndex:0
+-                                                           progress:-1
+-                                                          message:localize(@"i18n_str_260", nil)];
+-            taskItem.autoPresentDetail = YES;
+-            [[DownloadTaskManager sharedManager] setTaskWithId:taskItem.taskId state:DownloadTaskStateDownloading];
+-        }
+-
+-        [task resume];
+-    };
+-
+-    // 启动首次下载尝试
+-    attemptDownload();
++    taskItem.rawTask = operation;
++    [manager setTaskWithId:taskItem.taskId state:DownloadTaskStateDownloading];
+ }
+ 
+ /// 阶段14：整合包导入辅助方法
+@@ -5514,12 +5497,6 @@
+ }
+ 
+ - (void)modVersionViewController:(ModVersionViewController *)viewController didSelectVersion:(ModVersion *)version {
+-    NSDictionary *primaryFile = version.primaryFile;
+-    if (!primaryFile || ![primaryFile[@"url"] isKindOfClass:[NSString class]]) {
+-        [self showError:localize(@"i18n_str_265", nil)];
+-        return;
+-    }
+-
+     // 整合包走独立安装流程（下载+解析+导入），与普通 Mod 下载不同
+     if ([self.pendingDownloadType isEqualToString:@"modpack"]) {
+         NSDictionary *modpack = self.pendingModpackDict;
+@@ -5531,6 +5508,11 @@
+         return;
+     }
+ 
++    NSDictionary *primaryFile = version.primaryFile;
++    if (![primaryFile isKindOfClass:NSDictionary.class] || ![primaryFile[@"url"] isKindOfClass:NSString.class]) {
++        [self showError:localize(@"i18n_str_265", nil)];
++        return;
++    }
+     ModItem *itemToDownload = viewController.modItem;
+     itemToDownload.selectedVersionDownloadURL = primaryFile[@"url"];
+     itemToDownload.fileName = primaryFile[@"filename"] ?: [NSString stringWithFormat:@"%@.jar", itemToDownload.displayName];
+diff --git a/Natives/Info.plist b/Natives/Info.plist
+--- a/Natives/Info.plist
++++ b/Natives/Info.plist
+@@ -243,6 +243,19 @@
+ 		<string>UIInterfaceOrientationLandscapeLeft</string>
+ 		<string>UIInterfaceOrientationLandscapeRight</string>
+ 	</array>
++	<key>UTImportedTypeDeclarations</key>
++	<array>
++		<dict>
++			<key>UTTypeIdentifier</key><string>com.modrinth.mrpack</string>
++			<key>UTTypeDescription</key><string>Modrinth Modpack</string>
++			<key>UTTypeConformsTo</key><array><string>public.zip-archive</string></array>
++			<key>UTTypeTagSpecification</key>
++			<dict>
++				<key>public.filename-extension</key><array><string>mrpack</string></array>
++				<key>public.mime-type</key><string>application/x-modrinth-modpack+zip</string>
++			</dict>
++		</dict>
++	</array>
+ 	<key>UISupportsDocumentBrowser</key>
+ 	<true/>
+ 	<key>UIViewControllerBasedStatusBarAppearance</key>
+diff --git a/scripts/mobile_controls/test_air_pack_file.m b/scripts/mobile_controls/test_air_pack_file.m
+new file mode 100644
+--- /dev/null
++++ b/scripts/mobile_controls/test_air_pack_file.m
+@@ -0,0 +1,28 @@
++// macOS: xcrun clang -fobjc-arc -framework Foundation scripts/mobile_controls/test_air_pack_file.m -o /tmp/air-pack-file && /tmp/air-pack-file
++#import "../../Natives/installer/modpack/AirModrinthPackFile.h"
++#include <stdio.h>
++#include <stdlib.h>
++
++static void check(BOOL condition, const char *description) {
++    if (!condition) { fprintf(stderr, "FAIL: %s\n", description); exit(1); }
++}
++static NSDictionary *file(NSString *name, NSString *url, BOOL primary) {
++    return @{@"filename":name, @"url":url, @"primary":@(primary)};
++}
++int main(void) {
++    @autoreleasepool {
++        NSString *url = @"https://cdn.modrinth.com/fixture";
++        NSDictionary *aux = file(@"server.zip", url, YES);
++        NSDictionary *one = file(@"client.MRPACK", url, NO);
++        NSDictionary *two = file(@"client2.mrpack", url, YES);
++        NSArray *bad = @[NSNull.null, @"bad record", aux, file(@"mod.jar", url, NO),
++                         file(@"no-link.mrpack", @"", YES), file(@"unsafe.mrpack", @"http://example.test/a", YES)];
++        check(AirModrinthPackFile(NSNull.null) == nil, "malformed release");
++        check(AirModrinthPackFile(bad) == nil, "no installable client archive");
++        check(AirModrinthPackFile([bad arrayByAddingObject:one]) == one, "skip auxiliary files");
++        check(AirModrinthPackFile(@[aux, one, two]) == two, "prefer marked primary mrpack");
++        check(AirModrinthPackFile(@[one, file(@"third.mrpack", url, NO)]) == one, "stable fallback");
++        puts("Pack file selection cases passed.");
++    }
++    return 0;
++}
