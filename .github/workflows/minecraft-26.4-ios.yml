@@ -63,6 +63,9 @@ jobs:
           xcodebuild -version
           sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
           printf 'SDKPATH=%s\n' "$sdk" >> "$GITHUB_ENV"
+          if [[ "$HOST_POOL" == intel ]] && [[ "$(readlink /usr/local/bin/openssl || true)" == *openssl@1.1/* ]]; then
+            brew unlink openssl@1.1
+          fi
           brew install make ldid
           command -v gmake
           command -v ldid
@@ -111,6 +114,20 @@ jobs:
           set -euo pipefail
           export SLIMMED=0
           export BOOTJDK="$JAVA_HOME/bin"
+          # The generic Mach-O rewrite removes JNA's verified signature. Restore the
+          # original, already-targeted iOS binary after that rewrite and before ZIP.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('Makefile')
+          source = path.read_text()
+          anchor = "\techo '[Amethyst v$(VERSION)] payload - end'"
+          if source.count(anchor) != 1:
+              raise SystemExit('Packaging hook changed; refusing to alter the wrong recipe')
+          src = '$(SOURCEDIR)/Natives/resources/Frameworks/libairjnidispatch513.dylib'
+          dst = '$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/Frameworks/libairjnidispatch513.dylib'
+          install = f'\t/usr/bin/install -m 755 "{src}" "{dst}"\n\t/usr/bin/codesign --verify --strict "{dst}"\n'
+          path.write_text(source.replace(anchor, install + anchor))
+          PY
           gmake -j"$(sysctl -n hw.ncpu)" package PLATFORM=2
 
       - name: Verify package and record provenance
@@ -149,6 +166,9 @@ jobs:
               with tempfile.TemporaryDirectory() as temp:
                   dylib = Path(temp, "libairjnidispatch513.dylib")
                   dylib.write_bytes(ipa.read(jna_path))
+                  built_jna = Path("air-src/Natives/resources/Frameworks/libairjnidispatch513.dylib")
+                  if dylib.read_bytes() != built_jna.read_bytes():
+                      raise SystemExit("Packaged JNA differs from the verified source build")
                   jna_archs = subprocess.check_output(["xcrun", "lipo", "-archs", str(dylib)], text=True).split()
                   jna_platform = subprocess.check_output(["xcrun", "vtool", "-show-build", str(dylib)], text=True)
                   if jna_archs != ["arm64"] or "platform IOS" not in " ".join(jna_platform.split()):
