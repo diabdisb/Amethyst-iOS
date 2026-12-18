@@ -22,6 +22,8 @@ jobs:
         include:
           - runner: macos-15
             label: apple-silicon
+          - runner: macos-26
+            label: apple-silicon-macos26
           - runner: macos-15-intel
             label: intel
     runs-on: ${{ matrix.runner }}
@@ -63,12 +65,32 @@ jobs:
           xcodebuild -version
           sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
           printf 'SDKPATH=%s\n' "$sdk" >> "$GITHUB_ENV"
-          if [[ "$HOST_POOL" == intel ]] && [[ "$(readlink /usr/local/bin/openssl || true)" == *openssl@1.1/* ]]; then
-            brew unlink openssl@1.1
+          brew install make
+          brew_log="$(mktemp)"
+          if ! brew install ldid > "$brew_log" 2>&1; then
+            cat "$brew_log"
+            # The Intel image can fail to link the global openssl command even
+            # after both the library and ldid installed in their own prefixes.
+            if ! grep -Fq 'Could not symlink bin/openssl' "$brew_log" ||
+               ! grep -Fq 'is a symlink belonging to openssl@1.1' "$brew_log"; then
+              exit 1
+            fi
+          else
+            cat "$brew_log"
           fi
-          brew install make ldid
-          command -v gmake
-          command -v ldid
+          rm -f "$brew_log"
+          make_bin="$(brew --prefix make)/bin"
+          ldid_bin="$(brew --prefix ldid)/bin"
+          test -x "$make_bin/gmake"
+          test -x "$ldid_bin/ldid"
+          "$make_bin/gmake" --version
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          printf 'int main(void) { return 0; }\n' > "$smoke/probe.c"
+          xcrun --sdk macosx clang "$smoke/probe.c" -o "$smoke/probe"
+          "$ldid_bin/ldid" -S "$smoke/probe"
+          "$smoke/probe"
+          printf '%s\n%s\n' "$make_bin" "$ldid_bin" >> "$GITHUB_PATH"
 
       - name: Verify the 26.4 shader compatibility inputs
         working-directory: air-src
