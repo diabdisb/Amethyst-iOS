@@ -95,6 +95,15 @@ jobs:
             cmp "$temp/$preset" "Natives/resources/controlmap/$preset"
           done
 
+      - name: Build signed JNA for the 26.4 family
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C air-src apply --check ../tooling/jna-264.patch
+          git -C air-src apply ../tooling/jna-264.patch
+          bash -n tooling/build-ios-jna.sh
+          bash tooling/build-ios-jna.sh "$PWD/air-src/Natives/resources/Frameworks/libairjnidispatch513.dylib" "$PWD/air-src/Natives/resources/ThirdPartyNotices"
+
       - name: Compile a new IPA from source
         working-directory: air-src
         shell: bash
@@ -116,7 +125,7 @@ jobs:
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-Minecraft-26.4-maintenance-v3.ipa")
+          artifact = Path("output/Air-Minecraft-26.4-maintenance-v4.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
               files = ipa.namelist()
@@ -132,6 +141,19 @@ jobs:
                   archs = subprocess.check_output(["xcrun", "lipo", "-archs", str(binary)], text=True).split()
                   if archs != ["arm64"]:
                       raise SystemExit(f"Expected an arm64 iPhone executable, found {archs}")
+              app_dir = plist_path.rsplit("/", 1)[0]
+              jna_path = app_dir + "/Frameworks/libairjnidispatch513.dylib"
+              for license_file in ("JNA-LICENSE.txt", "libffi-LICENSE.txt"):
+                  if not ipa.read(app_dir + "/ThirdPartyNotices/" + license_file):
+                      raise SystemExit(f"Empty third-party notice: {license_file}")
+              with tempfile.TemporaryDirectory() as temp:
+                  dylib = Path(temp, "libairjnidispatch513.dylib")
+                  dylib.write_bytes(ipa.read(jna_path))
+                  jna_archs = subprocess.check_output(["xcrun", "lipo", "-archs", str(dylib)], text=True).split()
+                  jna_platform = subprocess.check_output(["xcrun", "vtool", "-show-build", str(dylib)], text=True)
+                  if jna_archs != ["arm64"] or "platform IOS" not in " ".join(jna_platform.split()):
+                      raise SystemExit("Packaged JNA is not device iOS ARM64")
+                  subprocess.run(["codesign", "--verify", "--strict", str(dylib)], check=True)
               for name in ("libSDL3.dylib", "libshaderc.dylib", "patchjna_agent.jar"):
                   if not any(item.endswith("/" + name) for item in files):
                       raise SystemExit(f"Missing package component: {name}")
@@ -147,6 +169,8 @@ jobs:
               "app_version": metadata.get("CFBundleShortVersionString"),
               "air_source_commit": os.environ["AIR_SOURCE"],
               "recipe_commit": os.environ["GITHUB_SHA"],
+              "jna_native_abi": "6.1.6",
+              "jna_upstream_commit": "4962fd7758493b7395e86578705d8a32f6238872",
               "build_host_pool": os.environ["HOST_POOL"],
               "build_host_arch": os.environ.get("RUNNER_ARCH"),
               "app_archs": archs,
@@ -161,7 +185,7 @@ jobs:
       - name: Upload IPA and provenance
         uses: actions/upload-artifact@v4
         with:
-          name: minecraft-26.4-ios-maintenance-v3-${{ matrix.label }}
+          name: minecraft-26.4-ios-maintenance-v4-${{ matrix.label }}
           path: output/
           if-no-files-found: error
           compression-level: 0
