@@ -1,0 +1,117 @@
+name: Minecraft 26.4 iOS test build
+
+on:
+  push:
+    branches: [minecraft-26.4-ios]
+    paths: ['.github/workflows/minecraft-26.4-ios.yml', 'compatibility/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: minecraft-264-ios
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      GIT_LFS_SKIP_SMUDGE: '1'
+      BUILD_MOBILEGL: '0'
+      AIR_SOURCE: '76baae8bb3bd2bef1cd8a92428bfadd0ecfd0fca'
+    steps:
+      - name: Check out build recipe
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Amethyst/Air source
+        uses: actions/checkout@v4
+        with:
+          repository: herbrine8403/Amethyst-iOS-MyRemastered
+          ref: 76baae8bb3bd2bef1cd8a92428bfadd0ecfd0fca
+          path: air-src
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Java 8 build tools
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '8'
+
+      - name: Prepare macOS toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          for xcode in /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.app; do
+            if [[ -d "$xcode" ]]; then sudo xcode-select -s "$xcode/Contents/Developer"; break; fi
+          done
+          xcodebuild -version
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          printf 'SDKPATH=%s\n' "$sdk" >> "$GITHUB_ENV"
+          brew install make ldid
+          command -v gmake
+          command -v ldid
+
+      - name: Verify the 26.4 shader compatibility inputs
+        working-directory: air-src
+        run: |
+          test "$(git rev-parse HEAD)" = "$AIR_SOURCE"
+          python3 scripts/verify_264_spv_shim.py
+
+      - name: Compile a new IPA from source
+        working-directory: air-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SLIMMED=0
+          export BOOTJDK="$JAVA_HOME/bin"
+          gmake -j"$(sysctl -n hw.ncpu)" package PLATFORM=2
+
+      - name: Verify package and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os, plistlib, shutil, zipfile
+
+          paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
+          if len(paths) != 1:
+              raise SystemExit(f"Expected one sideload IPA, found {paths}")
+          artifact = Path("output/Air-Minecraft-26.4-test.ipa")
+          shutil.copyfile(paths[0], artifact)
+          with zipfile.ZipFile(artifact) as ipa:
+              files = ipa.namelist()
+              plist_path, = [p for p in files if p.startswith("Payload/") and p.count("/") == 2 and p.endswith("/Info.plist")]
+              metadata = plistlib.loads(ipa.read(plist_path))
+              bundle_id = metadata["CFBundleIdentifier"]
+              if bundle_id != "com.air-devs.air":
+                  raise SystemExit(f"Unexpected bundle ID: {bundle_id}")
+              for name in ("libSDL3.dylib", "libshaderc.dylib", "patchjna_agent.jar"):
+                  if not any(item.endswith("/" + name) for item in files):
+                      raise SystemExit(f"Missing package component: {name}")
+          with artifact.open("rb") as file:
+              digest = hashlib.file_digest(file, "sha256").hexdigest()
+          Path("output/build-provenance.json").write_text(json.dumps({
+              "target_minecraft": "26.4", "bundle_id": bundle_id,
+              "app_version": metadata.get("CFBundleShortVersionString"),
+              "air_source_commit": os.environ["AIR_SOURCE"],
+              "recipe_commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"], "sha256": digest,
+              "verified": "built and inspected; no iPhone gameplay test"
+          }, indent=2) + "\n")
+          PY
+
+      - name: Upload IPA and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: minecraft-26.4-ios-test
+          path: output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
