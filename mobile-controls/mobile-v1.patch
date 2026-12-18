@@ -1,0 +1,1080 @@
+diff --git a/Natives/GameMenuOverlayView.m b/Natives/GameMenuOverlayView.m
+index 4351794e..83878e8e 100644
+--- a/Natives/GameMenuOverlayView.m
++++ b/Natives/GameMenuOverlayView.m
+@@ -134,7 +134,7 @@ static const CGFloat kDragThreshold = 10.0;
+ 
+ - (void)setupStatsLabel {
+     self.statsLabel = [[UILabel alloc] init];
+-    self.statsLabel.text = @"FPS: -- | MEM: --";
++    self.statsLabel.text = @"SWAP: -- | MEM: --";
+     self.statsLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightBold];
+     self.statsLabel.textColor = [UIColor whiteColor];
+     self.statsLabel.backgroundColor = [UIColor colorWithRed:0 green:0 blue:0 alpha:0.5];
+@@ -143,6 +143,7 @@ static const CGFloat kDragThreshold = 10.0;
+     self.statsLabel.layer.masksToBounds = YES;
+     self.statsLabel.textAlignment = NSTextAlignmentCenter;
+     self.statsLabel.numberOfLines = 1;
++    self.statsLabel.adjustsFontSizeToFitWidth = YES;
+     // 使用纯 frame 布局，位置通过 center 手动设置并持久化
+     self.statsLabel.frame = CGRectMake(0, 0, 130, 24);
+ 
+@@ -412,10 +413,9 @@ static const CGFloat kDragThreshold = 10.0;
+     // 在主线程更新（参照 FCL/ZL2 由游戏循环驱动）
+     // 使用 dispatch_async 避免阻塞调用方
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        if (fps >= 0) {
+-            self.statsLabel.text = [NSString stringWithFormat:@"FPS: %ld | MEM: %.0fMB",
+-                                    (long)fps, memoryMB];
+-        }
++        NSString *swapText = fps >= 0 ? [NSString stringWithFormat:@"%ld", (long)fps] : @"--";
++        self.statsLabel.text = [NSString stringWithFormat:@"SWAP: %@ | MEM: %.0fMB",
++                                swapText, memoryMB];
+     });
+ }
+ 
+diff --git a/Natives/SurfaceViewController.m b/Natives/SurfaceViewController.m
+index 98c31ee7..a3407acf 100644
+--- a/Natives/SurfaceViewController.m
++++ b/Natives/SurfaceViewController.m
+@@ -189,26 +189,11 @@ extern void *CallbackBridge_sdlWindowPtr(void);
+     return self;
+ }
+ 
+-// CADisplayLink 回调方法（正确签名：带 CADisplayLink* 参数）
+-//
+-// 关键修复（Vulkan/MoltenVK+OpenGL FPS 显示错误）：
+-// 之前用 viewDidLoad 时的静态字符串推断（isVulkanMode）决定是否递增 FPS 计数器，
+-// 但 graphicsApi=default 由 MC 内部决定，无法预判；且 MC 实际选择可能与配置不符。
+-// 现在每帧动态查询 pojavIsActualVulkanPath()（读 clientAPI == GLFW_NO_API），
+-// 与 MC 真实渲染路径一致，避免：
+-//   - 双重计数：Vulkan 渲染器但 MC 选 GL 路径，pojavSwapBuffers + displayLink 都计数
+-//   - 漏计数：graphicsApi=prefer_opengl 但 MC 走 Vulkan，displayLink 未启用 fallback
++// Display-link ticks drive input, not game-frame telemetry.
+ - (void)displayLinkTick:(CADisplayLink *)link {
+     [GyroInput tick];
+     [ControllerInput tick];
+-    // 动态判定：仅当 MC 真实走 Vulkan 路径时才递增 FPS 计数器
+-    BOOL actualVulkanPath = pojavIsActualVulkanPath();
+-    if (actualVulkanPath) {
+-        pojavIncrementFpsCounter();
+-    }
+     _tickCount++;
+-    // ★ [LOG-CLEAN] 原每帧/前 5 帧打 "[PLDisplayLinkTarget] displayLinkTick #N" ⇒ 已删除
+-    //   (CADisplayLink 高频回调; clientAPI 变化由实际路径行为自证, 无需逐帧日志)。
+ }
+ 
+ @end
+@@ -2133,6 +2118,11 @@ static BOOL ame87_mcVersionRequiresTextureBuffer(NSString *mcVersionId) {
+         [button addTarget:self action:@selector(executebtn_up_inside:) forControlEvents:UIControlEventTouchUpInside];
+         [button addTarget:self action:@selector(executebtn_up_outside:) forControlEvents:UIControlEventTouchUpOutside];
+ 
++        // The pan recognizer owns swipeable buttons and can cancel their tracking.
++        if (!isSwipeable) {
++            [button addTarget:self action:@selector(executebtn_cancel:) forControlEvents:UIControlEventTouchCancel];
++        }
++
+         if (isSwipeable) {
+             UIPanGestureRecognizer *panRecognizerButton = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(executebtn_swipe:)];
+             panRecognizerButton.delegate = self;
+@@ -2891,6 +2881,29 @@ static btRawAXFunc btRawAXGet(void) {
+ - (void)executebtn_up_inside:(ControlButton *)sender { [self executebtn_up:sender isOutside:NO]; }
+ - (void)executebtn_up_outside:(ControlButton *)sender { [self executebtn_up:sender isOutside:YES]; }
+ 
++- (void)executebtn_cancel:(ControlButton *)sender {
++    // Toggles did not send a new press on TouchDown.
++    if (sender.savedBackgroundColor != nil) { return; }
++    for (int i = 0; i < 4; i++) {
++        int keycode = ((NSNumber *)sender.properties[@"keycodes"][i]).intValue;
++        switch (keycode) {
++            case SPECIALBTN_MOUSEPRI:
++                CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, 0, 0);
++                break;
++            case SPECIALBTN_MOUSESEC:
++                CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_RIGHT, 0, 0);
++                break;
++            case SPECIALBTN_MOUSEMID:
++                CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_MIDDLE, 0, 0);
++                break;
++            default:
++                // Do not invoke release-only actions (keyboard, scroll, menu, etc.).
++                if (keycode > 0) { CallbackBridge_nativeSendKey(keycode, 0, 0, 0); }
++                break;
++        }
++    }
++}
++
+ - (void)executebtn_special_togglebtn:(int)held {
+     if (held) return;
+     self.toggleHidden = !self.toggleHidden;
+@@ -3633,7 +3646,8 @@ CALayer *Amethyst_SDL3RenderLayer(void) {
+     // 1. 读取 native swap buffer 计数器并重置（参照 FCL CallbackBridge.getFps()）
+     // pojavGetAndResetFps() 返回自上次调用以来的渲染帧数
+     // 采样间隔 1 秒（statsTimer 已改为 1s），所以返回值即为 FPS
+-    NSInteger fps = (NSInteger)pojavGetAndResetFps();
++    NSInteger swapCount = (NSInteger)pojavGetAndResetFps();
++    NSInteger fps = pojavIsActualVulkanPath() ? -1 : swapCount;
+ 
+     // 2. 获取内存占用（phys_footprint）
+     // 使用 task_vm_info 的 phys_footprint 字段，这是 iOS 上最准确的进程内存占用指标
+diff --git a/Natives/customcontrols/ControlJoystick.m b/Natives/customcontrols/ControlJoystick.m
+index dab3b7ec..6417c388 100644
+--- a/Natives/customcontrols/ControlJoystick.m
++++ b/Natives/customcontrols/ControlJoystick.m
+@@ -89,6 +89,9 @@ NSMutableDictionary* createButton(NSString* name, int* keycodes, NSString* dynam
+     CGFloat deadzone = 0.35;
+     if (!isGrabbing || radius >= maxRadius*deadzone) {
+         [self callbackMoveX:((center.x / self.frame.size.width)*2-1) Y:((-center.y / self.frame.size.height)*2+1)];
++    } else {
++        // Returning to the dead zone must release the previous WASD direction.
++        [self callbackMoveX:0 Y:0];
+     }
+ 
+ #ifdef DEBUG_JOYSTICK
+@@ -111,6 +114,16 @@ NSMutableDictionary* createButton(NSString* name, int* keycodes, NSString* dynam
+     }
+ }
+ 
++- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
++    [super touchesCancelled:touches withEvent:event];
++    if (isControlModifiable) return;
++
++    lastXValue = lastYValue = 0;
++    self.thumb.center = self.mCenter;
++    // Cancellation must never latch forward lock.
++    [self callbackMoveX:0 Y:0];
++}
++
+ - (void)callbackMoveX:(CGFloat)xValue Y:(CGFloat)yValue {
+ #ifdef DEBUG_JOYSTICK
+     static UILabel *debugLabel;
+diff --git a/Natives/egl_bridge.m b/Natives/egl_bridge.m
+index ed202fbf..69b14828 100644
+--- a/Natives/egl_bridge.m
++++ b/Natives/egl_bridge.m
+@@ -698,10 +698,6 @@ static void pojavEnforceViewportAtSwap(void) {
+     // 「只观测不纠正」，仍保留诊断价值。
+     if (fnGetIv == NULL) return;
+ 
+-    int eglW = 0, eglH = 0;
+-    if (!pojavEglSurfacePixelSize(&eglW, &eglH)) return;
+-    if (eglW <= 0 || eglH <= 0) return;
+-
+     typedef void (*fn_getiv_t)(uint32_t, int32_t *);
+     typedef void (*fn_vp_t)(int32_t, int32_t, int32_t, int32_t);
+     // 先看当前绑定的 framebuffer。这是判定能否安全纠正的依据：
+@@ -710,6 +706,14 @@ static void pojavEnforceViewportAtSwap(void) {
+     int32_t fb = -1;
+     ((fn_getiv_t)fnGetIv)(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &fb);
+ 
++    // Offscreen viewports are never corrected. Preserve startup diagnostics,
++    // but skip the EGL-size and viewport queries afterward in this case.
++    if (fb > 0 && logBudget == 0) return;
++
++    int eglW = 0, eglH = 0;
++    if (!pojavEglSurfacePixelSize(&eglW, &eglH)) return;
++    if (eglW <= 0 || eglH <= 0) return;
++
+     int32_t v[4] = {0, 0, 0, 0};
+     ((fn_getiv_t)fnGetIv)(0x0BA2 /* GL_VIEWPORT */, v);
+     int32_t vw = v[2], vh = v[3];
+diff --git a/Natives/input/GyroInput.m b/Natives/input/GyroInput.m
+index a1606532..961f5635 100644
+--- a/Natives/input/GyroInput.m
++++ b/Natives/input/GyroInput.m
+@@ -42,6 +42,14 @@ static CMMotionManager* cmInstance;
+         return;
+     }
+ 
++    // Fetch one coherent motion sample for both axes.
++    CMDeviceMotion *motion = cmInstance.deviceMotion;
++    if (!motion) {
++        lastFrameTime = 0;
++        return;
++    }
++    CMRotationRate rate = motion.rotationRate;
++
+     // Compute delta since last tick time
+     CGFloat frameTime = CACurrentMediaTime();
+     CGFloat factor = gyroSensitivity;
+@@ -55,11 +63,11 @@ static CMMotionManager* cmInstance;
+         factor *= -1;
+     }
+     if (gyroSwapAxis) {
+-        lastXValue = cmInstance.deviceMotion.rotationRate.y / (M_PI*90) * windowWidth * factor * gyroInvertX;
+-        lastYValue = -cmInstance.deviceMotion.rotationRate.x / (M_PI*180) * windowHeight * factor;
++        lastXValue = rate.y / (M_PI*90) * windowWidth * factor * gyroInvertX;
++        lastYValue = -rate.x / (M_PI*180) * windowHeight * factor;
+     } else {
+-        lastXValue = cmInstance.deviceMotion.rotationRate.x / (M_PI*180) * windowWidth * factor * gyroInvertX;
+-        lastYValue = cmInstance.deviceMotion.rotationRate.y / (M_PI*90) * windowHeight * factor;
++        lastXValue = rate.x / (M_PI*180) * windowWidth * factor * gyroInvertX;
++        lastYValue = rate.y / (M_PI*90) * windowHeight * factor;
+     }
+ 
+     SurfaceViewController *vc = [SurfaceViewController currentInstance];
+diff --git a/Natives/main.m b/Natives/main.m
+index 1edce10e..6c22d9ef 100644
+--- a/Natives/main.m
++++ b/Natives/main.m
+@@ -398,6 +398,15 @@ void init_setupCustomControls() {
+     [fm createDirectoryAtPath:controlPath withIntermediateDirectories:NO attributes:nil error:nil];
+     generateAndSaveDefaultControl();
+     generateAndSaveCustomControl();
++    // Install optional presets without replacing users' current layouts.
++    for (NSString *name in @[@"crosshair-joystick-v1", @"crosshair-dpad-v1"]) {
++        NSString *preset = [NSBundle.mainBundle pathForResource:name ofType:@"json" inDirectory:@"controlmap"];
++        NSString *target = [controlPath stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"json"]];
++        if (preset && ![fm fileExistsAtPath:target]) {
++            [fm copyItemAtPath:preset toPath:target error:nil];
++        }
++    }
++
+     NSString *gamepadControlPath = [controlPath stringByAppendingPathComponent:@"gamepads"];
+     [fm createDirectoryAtPath:gamepadControlPath withIntermediateDirectories:NO attributes:nil error:nil];
+     generateAndSaveDefaultControlForGamepad();
+diff --git a/Natives/resources/controlmap/crosshair-dpad-v1.json b/Natives/resources/controlmap/crosshair-dpad-v1.json
+new file mode 100644
+index 00000000..762169eb
+--- /dev/null
++++ b/Natives/resources/controlmap/crosshair-dpad-v1.json
+@@ -0,0 +1,353 @@
++{
++  "version": 7,
++  "scaledAt": 100,
++  "mControlDataList": [
++    {
++      "name": "Jump",
++      "keycodes": [
++        32,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${right}-px(16)",
++      "dynamicY": "${bottom}-px(38)",
++      "width": 56,
++      "height": 56,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "Use",
++      "keycodes": [
++        -4,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${right}-px(16)",
++      "dynamicY": "${bottom}-px(38)-1.2*${height}",
++      "width": 56,
++      "height": 56,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "Attack",
++      "keycodes": [
++        -3,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${right}-px(26)-1.0*${width}",
++      "dynamicY": "${bottom}-px(38)-1.2*${height}",
++      "width": 56,
++      "height": 56,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "Sneak",
++      "keycodes": [
++        340,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(16)",
++      "dynamicY": "${bottom}-px(55)-2.5*${height}",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "Sprint",
++      "keycodes": [
++        341,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(24)+1.0*${width}",
++      "dynamicY": "${bottom}-px(55)-2.5*${height}",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "Chat",
++      "keycodes": [
++        84,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "0.5*${screen_width}-1.65*${width}",
++      "dynamicY": "${top}+px(10)",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "Pack",
++      "keycodes": [
++        69,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "0.5*${screen_width}-0.5*${width}",
++      "dynamicY": "${top}+px(10)",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "Esc",
++      "keycodes": [
++        256,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "0.5*${screen_width}+0.65*${width}",
++      "dynamicY": "${top}+px(10)",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "Keys",
++      "keycodes": [
++        -1,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "0.24*${screen_width}",
++      "dynamicY": "${top}+px(10)",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "Mouse",
++      "keycodes": [
++        -5,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${right}-px(16)",
++      "dynamicY": "${top}+px(10)",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "HUD",
++      "keycodes": [
++        -2,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(16)",
++      "dynamicY": "${top}+px(6)",
++      "width": 44,
++      "height": 44,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "▲",
++      "keycodes": [
++        87,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(23)+1*${width}",
++      "dynamicY": "${bottom}-px(55)-1*${height}",
++      "width": 42,
++      "height": 42,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "◀",
++      "keycodes": [
++        65,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(16)+0*${width}",
++      "dynamicY": "${bottom}-px(48)-1*${height}",
++      "width": 42,
++      "height": 42,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "▼",
++      "keycodes": [
++        83,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(23)+1*${width}",
++      "dynamicY": "${bottom}-px(48)-0*${height}",
++      "width": 42,
++      "height": 42,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "▶",
++      "keycodes": [
++        68,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(30)+2*${width}",
++      "dynamicY": "${bottom}-px(48)-1*${height}",
++      "width": 42,
++      "height": 42,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    }
++  ],
++  "mDrawerDataList": [],
++  "mJoystickDataList": []
++}
+diff --git a/Natives/resources/controlmap/crosshair-joystick-v1.json b/Natives/resources/controlmap/crosshair-joystick-v1.json
+new file mode 100644
+index 00000000..07ca1fac
+--- /dev/null
++++ b/Natives/resources/controlmap/crosshair-joystick-v1.json
+@@ -0,0 +1,287 @@
++{
++  "version": 7,
++  "scaledAt": 100,
++  "mControlDataList": [
++    {
++      "name": "Jump",
++      "keycodes": [
++        32,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${right}-px(16)",
++      "dynamicY": "${bottom}-px(38)",
++      "width": 56,
++      "height": 56,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "Use",
++      "keycodes": [
++        -4,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${right}-px(16)",
++      "dynamicY": "${bottom}-px(38)-1.2*${height}",
++      "width": 56,
++      "height": 56,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "Attack",
++      "keycodes": [
++        -3,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${right}-px(26)-1.0*${width}",
++      "dynamicY": "${bottom}-px(38)-1.2*${height}",
++      "width": 56,
++      "height": 56,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "Sneak",
++      "keycodes": [
++        340,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(16)",
++      "dynamicY": "${bottom}-px(55)-2.5*${height}",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "Sprint",
++      "keycodes": [
++        341,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(24)+1.0*${width}",
++      "dynamicY": "${bottom}-px(55)-2.5*${height}",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "Chat",
++      "keycodes": [
++        84,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "0.5*${screen_width}-1.65*${width}",
++      "dynamicY": "${top}+px(10)",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "Pack",
++      "keycodes": [
++        69,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "0.5*${screen_width}-0.5*${width}",
++      "dynamicY": "${top}+px(10)",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false
++    },
++    {
++      "name": "Esc",
++      "keycodes": [
++        256,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "0.5*${screen_width}+0.65*${width}",
++      "dynamicY": "${top}+px(10)",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "Keys",
++      "keycodes": [
++        -1,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "0.24*${screen_width}",
++      "dynamicY": "${top}+px(10)",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "Mouse",
++      "keycodes": [
++        -5,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${right}-px(16)",
++      "dynamicY": "${top}+px(10)",
++      "width": 48,
++      "height": 48,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    },
++    {
++      "name": "HUD",
++      "keycodes": [
++        -2,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(16)",
++      "dynamicY": "${top}+px(6)",
++      "width": 44,
++      "height": 44,
++      "opacity": 0.85,
++      "cornerRadius": 100,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": true
++    }
++  ],
++  "mDrawerDataList": [],
++  "mJoystickDataList": [
++    {
++      "name": "",
++      "keycodes": [
++        0,
++        0,
++        0,
++        0
++      ],
++      "dynamicX": "${left}+px(16)",
++      "dynamicY": "${bottom}-px(55)",
++      "width": 112,
++      "height": 112,
++      "opacity": 0.85,
++      "cornerRadius": 0,
++      "bgColor": 1714631475,
++      "strokeColor": -1,
++      "strokeWidth": 1,
++      "isToggle": false,
++      "isSwipeable": false,
++      "passThruEnabled": false,
++      "displayInGame": true,
++      "displayInMenu": false,
++      "absolute": true,
++      "forwardLock": false
++    }
++  ]
++}
+diff --git a/scripts/mobile_controls/presets.py b/scripts/mobile_controls/presets.py
+new file mode 100644
+index 00000000..77ce93d0
+--- /dev/null
++++ b/scripts/mobile_controls/presets.py
+@@ -0,0 +1,39 @@
++"""Generate Air controlmap v7 presets and test their geometry off-device."""
++import itertools
++import json
++import re
++import sys
++from pathlib import Path
++
++def b(name,key,x,y,size,menu=False):
++    return dict(name=name,keycodes=[key,0,0,0],dynamicX=x,dynamicY=y,width=size,height=size,opacity=.85,cornerRadius=100,bgColor=0x66333333,strokeColor=-1,strokeWidth=1,isToggle=False,isSwipeable=False,passThruEnabled=False,displayInGame=True,displayInMenu=menu)
++B=[b('Jump',32,'${right}-px(16)','${bottom}-px(38)',56),b('Use',-4,'${right}-px(16)','${bottom}-px(38)-1.2*${height}',56,True),b('Attack',-3,'${right}-px(26)-1.0*${width}','${bottom}-px(38)-1.2*${height}',56,True),b('Sneak',340,'${left}+px(16)','${bottom}-px(55)-2.5*${height}',48),b('Sprint',341,'${left}+px(24)+1.0*${width}','${bottom}-px(55)-2.5*${height}',48),b('Chat',84,'0.5*${screen_width}-1.65*${width}','${top}+px(10)',48),b('Pack',69,'0.5*${screen_width}-0.5*${width}','${top}+px(10)',48),b('Esc',256,'0.5*${screen_width}+0.65*${width}','${top}+px(10)',48,True),b('Keys',-1,'0.24*${screen_width}','${top}+px(10)',48,True),b('Mouse',-5,'${right}-px(16)','${top}+px(10)',48,True),b('HUD',-2,'${left}+px(16)','${top}+px(6)',44,True)]
++J=b('',0,'${left}+px(16)','${bottom}-px(55)',112)
++J.update(absolute=True,forwardLock=False,cornerRadius=0)
++D=[b(label,key,f'${{left}}+px({x})+{col}*${{width}}',f'${{bottom}}-px({y})-{row}*${{height}}',42) for label,key,x,col,y,row in [
++    ('▲',87,23,1,55,1),('◀',65,16,0,48,1),('▼',83,23,1,48,0),('▶',68,30,2,48,1)
++]]
++def rect(k,w,h,s):
++    a,z=k['width']*s,k['height']*s
++    env=dict(right=w-a,bottom=h-z,left=0,top=0,width=a,height=z,screen_width=w,screen_height=h)
++    def val(t):
++        # Expressions are hardcoded in this generator, not read from external input.
++        return eval(re.sub(r'\$\{(\w+)\}',lambda m: str(env[m[1]]),t), {"__builtins__":{}, "px": lambda n:n})
++    return val(k['dynamicX']),val(k['dynamicY']),a,z
++def overlap(a,b):
++    x,y,w,h=a
++    X,Y,W,H=b
++    return min(x+w,X+W)>max(x,X) and min(y+h,Y+H)>max(y,Y)
++count=0
++for name,buttons,sticks in [('crosshair-joystick-v1',B,[J]),('crosshair-dpad-v1',B+D,[])]:
++    target=Path(sys.argv[1]) / (name+'.json')
++    for (w,h),s in itertools.product([(680,320),(800,360),(875,402),(1100,760)],[.8,1,1.2]):
++        for mode in ('displayInGame','displayInMenu'):
++            keys=[(k['name'],rect(k,w,h,s)) for k in buttons+sticks if k[mode]]
++            for n,(x,y,a,z) in keys:
++                assert 0<=x<=w-a and 0<=y<=h-z,(name,w,h,s,n)
++            for (n,a),(m,z) in itertools.combinations(keys,2):
++                assert not overlap(a,z),(name,w,h,s,n,m,a,z)
++            count+=1
++    target.write_text(json.dumps(dict(version=7,scaledAt=100,mControlDataList=buttons,mDrawerDataList=[],mJoystickDataList=sticks),ensure_ascii=False,indent=2)+'\n')
++print(f'{count} layout profiles passed geometry checks')
+diff --git a/scripts/mobile_controls/test_air_touch_cancel.py b/scripts/mobile_controls/test_air_touch_cancel.py
+new file mode 100644
+index 00000000..f3abb576
+--- /dev/null
++++ b/scripts/mobile_controls/test_air_touch_cancel.py
+@@ -0,0 +1,58 @@
++"""Portable routing regression. Models the pinned Air handlers, not UIKit."""
++import re
++import sys
++from pathlib import Path
++
++source = Path(sys.argv[1]).read_text()
++load = source.split("- (void)loadCustomControls {", 1)[1]
++load = load.split("- (void)viewWillTransitionToSize:", 1)[0]
++bindings = {}
++for action, event in re.findall(
++    r"\[button addTarget:self action:@selector\(executebtn_(\w+):\)"
++    r" forControlEvents:UIControlEvent(\w+)\];", load
++):
++    bindings[event] = action
++
++# Confirm the exact pinned source semantics on which this replay relies.
++assert "if (sender.savedBackgroundColor == nil) { [self executebtn:sender withAction:ACTION_DOWN]; }" in source
++assert "if (isOutside || sender.savedBackgroundColor == nil) { return; }" in source
++assert "executebtn_up_outside:(ControlButton *)sender { [self executebtn_up:sender isOutside:YES]; }" in source
++assert "executebtn_up_inside:(ControlButton *)sender { [self executebtn_up:sender isOutside:NO]; }" in source
++if "TouchCancel" in bindings:
++    assert re.search(r"if \(!isSwipeable\) \{\s+\[button addTarget:[^\n]+UIControlEventTouchCancel", load)
++
++    cancel = source.split("- (void)executebtn_cancel:(ControlButton *)sender {", 1)[1]
++    cancel = cancel.split("- (void)executebtn_special_togglebtn:", 1)[0]
++    assert "if (sender.savedBackgroundColor != nil) { return; }" in cancel
++    assert "CallbackBridge_nativeSendKey(keycode, 0, 0, 0)" in cancel
++    assert cancel.count("CallbackBridge_nativeSendMouseButton") == 3
++    assert "executebtn:" not in cancel
++
++def replay(toggle, *events, momentary_input=True):
++    held = False
++    edges = []
++    for event in events:
++        handler = bindings.get(event)
++        if handler == "down" and not toggle and momentary_input:
++            held = True
++            edges.append("DOWN")
++        elif handler in ("up_inside", "up_outside") and not toggle:
++            held = False
++            edges.append("UP" if momentary_input else "RELEASE_ONLY_ACTION")
++        elif handler == "cancel" and not toggle and momentary_input:
++            held = False
++            edges.append("UP")
++        elif handler == "up_inside" and toggle:
++            held = not held
++            edges.append("DOWN" if held else "UP")
++    return edges, held
++
++assert replay(False, "TouchDown", "TouchUpInside") == (["DOWN", "UP"], False)
++assert replay(False, "TouchDown", "TouchUpOutside") == (["DOWN", "UP"], False)
++assert replay(True, "TouchDown", "TouchCancel") == ([], False)
++assert replay(True, "TouchDown", "TouchUpInside", "TouchDown", "TouchCancel") == (["DOWN"], True)
++actual = replay(False, "TouchDown", "TouchCancel")
++assert actual == (["DOWN", "UP"], False), f"canceled movement button stays pressed: {actual}"
++assert replay(False, "TouchDown", "TouchCancel", momentary_input=False) == ([], False)
++assert replay(False, "TouchDown", "TouchUpOutside", momentary_input=False) == (["RELEASE_ONLY_ACTION"], False)
++print("PASS: native momentary/toggle touch routing, 7 cases")
+diff --git a/scripts/mobile_controls/verify_mobile.py b/scripts/mobile_controls/verify_mobile.py
+new file mode 100644
+index 00000000..7d44e46b
+--- /dev/null
++++ b/scripts/mobile_controls/verify_mobile.py
+@@ -0,0 +1,78 @@
++"""Portable controls/build checks. UIKit and frame rate still need a device."""
++import itertools
++import re
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++src = Path(sys.argv[1]) / "Natives"
++joystick = (src / "customcontrols/ControlJoystick.m").read_text()
++assert re.search(r'deadzone\) \{[^}]+\} else \{[^}]+callbackMoveX:0 Y:0', joystick), "no centered-stick release"
++cancel = joystick.split('- (void)touchesCancelled:', 1)[1].split('- (void)callbackMoveX:', 1)[0]
++assert 'callbackMoveX:0 Y:0' in cancel and 'fwdLockView' not in cancel
++gyro = (src / "input/GyroInput.m").read_text()
++assert gyro.count('cmInstance.deviceMotion') == 1
++assert len(re.findall(r'rate\.[xy]', gyro)) == 4
++surface = (src / "SurfaceViewController.m").read_text()
++tick = surface.split('- (void)displayLinkTick:(CADisplayLink *)link {', 1)[1].split('\n}', 1)[0]
++assert 'pojavIncrementFpsCounter' not in tick and 'pojavIsActualVulkanPath() ? -1 : swapCount' in surface
++
++gl = (src / "egl_bridge.m").read_text()
++fn = gl.split('static void pojavEnforceViewportAtSwap(void) {', 1)[1].split('\n}', 1)[0]
++fn = re.sub(r'NSLog\(@', 'NOLOG(', fn)
++program = r'''
++#include <stdint.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++#include <assert.h>
++#define NOLOG(...) ((void)0)
++static int fb, w, h, vw, vh, readable = 1, queries_gl, queries_egl, corrected;
++static void getiv(uint32_t key, int32_t *p) {
++    if (key == 0x8CA6) *p = fb;
++    else { assert(key == 0x0BA2); p[2] = vw; p[3] = vh; ++queries_gl; }
++}
++static void viewport(int32_t x, int32_t y, int32_t dx, int32_t dy) {
++    assert(fb == 0 && x == 0 && y == 0 && dx == w && dy == h);
++    corrected++;
++}
++static void *pojavResolveTrustedGl(const char *n) {
++    return strcmp(n, "glGetIntegerv") == 0 ? (void *)getiv : (void *)viewport;
++}
++static int pojavEglSurfacePixelSize(int *dw, int *dh) {
++    ++queries_egl; *dw=w; *dh=h; return readable;
++}
++static void guard(void) {
++''' + fn + r'''
++}
++int main(void) {
++    w=2868; h=1320; vw=320; vh=480; fb=2;
++    for (int i=0; i<8; ++i) guard();
++    assert(queries_gl==8 && queries_egl==8 && corrected==0);
++    int n = 0;
++    for (int k = 0; k < 10; k++) {
++        for (int f = -1; f < 4; f++) {
++            for (int s = 0; s < 3; s++) {
++                for (int matched = 0; matched < 2; matched++) {
++                    fb=f; readable=s!=0; w=s==1 ? 0 : 2000+k;
++                    vw=matched ? w : w+1; vh=h;
++                    int old_e=queries_egl, old_g=queries_gl, old_c=corrected;
++                    guard();
++                    assert(queries_egl-old_e == (f<=0));
++                    assert(queries_gl-old_g == (f<=0 && s==2));
++                    assert(corrected-old_c == (f==0 && s==2 && !matched));
++                    ++n;
++                }
++            }
++        }
++    }
++    printf("Viewport guard: 8 startup + %d generated cases passed\n", n);
++}
++'''
++with tempfile.TemporaryDirectory() as tmp:
++    c, exe = Path(tmp)/"test.c", Path(tmp)/"test"
++    c.write_text(program)
++    subprocess.run(["cc", "-std=c99", "-O2", str(c), "-o", str(exe)], check=True)
++    subprocess.run([str(exe)], check=True)
++print("Source checks: centered/canceled joystick, coherent gyro, Vulkan overlay")
