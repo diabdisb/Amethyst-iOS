@@ -187,7 +187,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp tooling/AirCompat264.h air-src/Natives/AirCompat264.h
+          cp tooling/v8/AirCompat264.h air-src/Natives/AirCompat264.h
           python3 - <<'PY'
           from pathlib import Path
           def replace_one(data, old, new):
@@ -245,15 +245,43 @@ jobs:
                   if (AirCompat264BaseForLaunch(fabric) || AirCompat264FabricBase(fabric, vanilla)) return 4;
                   fabric[@"inheritsFrom"] = @"26.4.1";
                   fabric[@"libraries"] = @[@{@"name":@"net.fabricmc:fabric-loader:0.19.0"}];
-                  if (AirCompat264FabricBase(fabric, vanilla)) return 5;
+                  if (![AirCompat264FabricBase(fabric, vanilla) isEqual:@"26.4.1"]) return 5;
+                  fabric[@"libraries"] = @[@{@"name":@"net.fabricmc:fabric-loader:unrecognized"}];
+                  if (AirCompat264FabricBase(fabric, vanilla)) return 7;
                   fabric[@"mainClass"] = @"another.loader.Main";
                   if (AirCompat264BaseForLaunch(fabric)) return 6;
               }
               return 0;
           }
           OBJC
-          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I tooling "$temp/test.m" -o "$temp/test"
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I tooling/v8 "$temp/test.m" -o "$temp/test"
           "$temp/test"
+
+      - name: Apply and test Modrinth and launcher cleanup
+        working-directory: air-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          for patch in remove-ai quiet-startup modrinth-packs pack-preflight inventory-shift; do
+            git apply --check "../tooling/v8/$patch.patch"
+            git apply "../tooling/v8/$patch.patch"
+          done
+          python3 ../tooling/v8/quiet-updates.py .
+          python3 scripts/mobile_controls/verify_no_ai.py .
+          python3 scripts/mobile_controls/test_shift_click.py .
+          if grep -Eq 'showTranslationNoticeIfNeeded|amePresentVersionIsolationWizardIfNeeded|performStartupCheckFromPresenter' Natives/SceneDelegate.m; then
+            echo "Optional startup modal still enabled" >&2
+            exit 1
+          fi
+          grep -q checkForUpdateFromSettings Natives/LauncherPreferencesViewController.m
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation scripts/mobile_controls/test_air_pack_file.m -o "$temp/pack-file"
+          "$temp/pack-file"
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I Natives tests/air_pack_requirements.m -o "$temp/pack-requirements"
+          "$temp/pack-requirements"
+          cc -std=c99 -I Natives tests/air_runtime_choice.c -o "$temp/runtime-choice"
+          "$temp/runtime-choice"
 
       - name: Stage verified MoltenVK 1.4.2 for iOS
         shell: bash
@@ -323,7 +351,7 @@ jobs:
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-Minecraft-26.4-maintenance-v7.ipa")
+          artifact = Path("output/Air-Minecraft-26.4-maintenance-v8.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
               files = ipa.namelist()
@@ -394,11 +422,12 @@ jobs:
               "verified": "built and inspected; no iPhone gameplay test"
           }, indent=2) + "\n")
           PY
+          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-Minecraft-26.4-maintenance-v8.ipa
 
       - name: Upload IPA and provenance
         uses: actions/upload-artifact@v4
         with:
-          name: minecraft-26.4-ios-maintenance-v7-${{ matrix.label }}
+          name: minecraft-26.4-ios-maintenance-v8-${{ matrix.label }}
           path: output/
           if-no-files-found: error
           compression-level: 0
