@@ -1,0 +1,153 @@
+--- a/Natives/sdl3_hook.m
++++ b/Natives/sdl3_hook.m
+@@ -31,8 +31,8 @@
+ #import <UIKit/UIKit.h>
+ #import "utils.h"
+ #include "shader_cap_probe.h"   // ★ [SHADER-CAP] GL 能力探测/诚实上报/入口映射
+-extern CALayer *Amethyst_SDL3RenderLayer(void);
+-static void ame_applyLauncherResolutionToSDLLayer(void);
++static bool ame_sdlNativeVulkanWindow(void *window);
++static uint64_t ame_sdlCreateDensityFlags(uint64_t flags, float requestedScale);
+ bool ame_sdlVulkanWindowActive(void);
+ static void ame_noteVulkanWindowFlags(void *window, uint64_t flags);
+ static void ame_forgetVulkanWindow(void *window);
+@@ -73,7 +73,7 @@
+ // SDL3 里 bool 就是 C99 _Bool（1 字节），这里用 int 做 ABI 安全的返回类型，
+ // 只取其"非零即成功"的语义，避免与 Objective-C 的 BOOL 混淆。
+ typedef bool (*ame_fn_SDL_GL_SetAttribute)(int attr, int value);
+-typedef void *(*ame_fn_SDL_CreateWindow)(const char *title, int w, int h, uint32_t flags);
++typedef void *(*ame_fn_SDL_CreateWindow)(const char *title, int w, int h, uint64_t flags);
+ typedef void *(*ame_fn_SDL_CreateWindowWithProperties)(uint32_t props);
+ typedef void (*ame_fn_SDL_DestroyWindow)(void *window);
+ typedef bool (*ame_fn_SDL_SetWindowSize)(void *window, int w, int h);
+@@ -737,6 +737,10 @@
+ // 而 points 仍恒为全屏逻辑尺寸（供输入坐标与 GUI 布局），两者解耦，
+ // 行为与 GLFW 路径一致：改分辨率只改渲染像素，画面布局不变。
+ static bool ame_SDL_GetWindowSizeInPixels(void *window, int *w, int *h) {
++    // The native Vulkan window's pixel extent belongs to SDL, not our EGL surface.
++    if (ame_sdlNativeVulkanWindow(window)) {
++        return ame_real_GetWindowSizeInPixels && ame_real_GetWindowSizeInPixels(window, w, h);
++    }
+     int sw = 0, sh = 0;
+     if (ame_launcherPixelSize(&sw, &sh)) {
+         if (w != NULL) *w = sw;
+@@ -1190,6 +1194,13 @@
+     if (ev->window.type != AME_SDL_EVENT_WINDOW_RESIZED &&
+         ev->window.type != AME_SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED &&
+         ev->window.type != AME_SDL_EVENT_WINDOW_METAL_VIEW_RESIZED) return;
++    if (ev->window.type != AME_SDL_EVENT_WINDOW_RESIZED && ame_sdlVulkanWindowActive()) {
++        // Native SDL pixel and Metal notifications are already authoritative.
++        // Do not call main-thread-only SDL_GetWindowFromID from the JVM poller.
++        // Keep all physical notifications intact while SDL owns presentation;
++        // RESIZED remains in the launcher's logical touch-coordinate space.
++        return;
++    }
+ 
+     // 先判类型再查尺寸：PollEvent 每帧多次调用，非窗口事件零开销。
+     int pw = 0, ph = 0;
+@@ -1423,8 +1434,7 @@
+         ame_real_PollEvent =
+             (ame_fn_SDL_PollEvent)ame_real_dlsym("SDL_PollEvent");
+     }
+-    // Vulkan 路径的分辨率同步（幂等，命中一次后自锁）。
+-    ame_applyLauncherResolutionToSDLLayer();
++    // Native Vulkan owns its Metal drawable. Polling input must never resize it.
+     // Task 56：丢弃 MINIMIZED 后取下一条（单事件出口，循环即可）。
+     for (;;) {
+         bool got = (ame_real_PollEvent != NULL) ? ame_real_PollEvent(event) : false;
+@@ -2141,19 +2151,20 @@
+ // 这里先声明：Clang 下静态函数先用后定义属隐式声明，是 error 不是 warning。
+ static void ame_clearVulkanPathForGl(void);
+ 
+-static void *ame_SDL_CreateWindow(const char *title, int w, int h, uint32_t flags) {
++static void *ame_SDL_CreateWindow(const char *title, int w, int h, uint64_t flags) {
+     // ★ [GLFW-FLOW] SDL3 窗口链在跑的判据行：本函数被调用 ⇒ MC 走的是 SDL3 路径
+     //   （MC 26.3+），此时不会调用 glfwCreateWindow / pojavSetWindowHint。反过来
+     //   egl_bridge.m 的 pojavSetWindowHint 一旦被调用即证明走 GLFW 链。两条链互斥，
+     //   本行与 [GLFW-FLOW] GLFW path active 行一起用可在日志里一眼分清用了哪条。
++    flags = ame_sdlCreateDensityFlags(flags, resolutionScale);
+     static dispatch_once_t ameSdlPathLogged;
+     dispatch_once(&ameSdlPathLogged, ^{
+-        NSLog(@"[GLFW-FLOW] SDL3 path active: ame_SDL_CreateWindow hooked & called (first title=%s %dx%d flags=0x%x) -- GLFW windowing API NOT used",
+-              title ? title : "(null)", w, h, flags);
++        NSLog(@"[GLFW-FLOW] SDL3 path active: ame_SDL_CreateWindow hooked & called (first title=%s %dx%d flags=0x%llx) -- GLFW windowing API NOT used",
++              title ? title : "(null)", w, h, (unsigned long long)flags);
+     });
+     ame_forceEglProfileEs();
+-    NSDebugLog(@"[SDLHook] SDL_CreateWindow title=%s %dx%d flags=0x%x",
+-               title ? title : "(null)", w, h, flags);
++    NSDebugLog(@"[SDLHook] SDL_CreateWindow title=%s %dx%d flags=0x%llx",
++               title ? title : "(null)", w, h, (unsigned long long)flags);
+     bool reuse = ame_shouldReusePrimaryWindow();
+     if (reuse && ame_primaryWindow != NULL) {
+         ame_primaryWindowRefs++;
+@@ -2339,58 +2350,18 @@
+     if (window) atomic_compare_exchange_strong(&ame_vulkanWindow, &window, NULL);
+ }
+ 
+-// —— Vulkan 路径：把启动器的分辨率缩放同步到 SDL 的呈现层 ——
+-//
+-// MC 26.3 在 Vulkan 下**不经 SDL 取窗口尺寸**，而是直接查 metalview 的
+-// swapchain extent（见 ame_SDL_CreateWindow 处注释「Vulkan 不受影响正是因为
+-// 它不经 SDL 取尺寸，而是直接查 metalview 的 swapchain extent」）。
+-// 而 SDL 以 UIScreen.scale（本设备 3.0）全分辨率建层 —— iPhone X 上恒为
+-// 2436x1125 —— 完全不知道启动器的 video.resolution。于是「切换分辨率」对
+-// Vulkan 无效：设 25% 与设 100% 渲染出来的像素完全一样。
+-//
+-// 这里把启动器算好的目标像素尺寸写回 SDL 的呈现层。目标尺寸直接取自
+-// GameSurfaceView.layer.drawableSize（即 updateSavedResolution 里
+-// physicalSize x resolutionScale 的结果），不新增跨模块接口。
+-//
+-// 安全阀（确保不引入新问题）：
+-//   - 仅在 Vulkan 路径动作；GL 路径由 EGL surface / 1x 对齐负责，一律不碰
+-//   - 差值 <= 2px 视为已一致，不动：100% 分辨率下两者只差 1px（奇偶取整），
+-//     因此默认分辨率时本函数恒为空操作
+-//   - 命中或确认一致后即自锁，不再重复执行
+-static void ame_applyLauncherResolutionToSDLLayer(void) {
+-    static atomic_int budget = 900;
+-    static atomic_flag pending = ATOMIC_FLAG_INIT;
+-    if (atomic_load(&budget) <= 0 || !ame_sdlVulkanWindowActive()) return;
+-
+-    // PollEvent may run many times while UIKit is busy. Keep one pending check,
+-    // leaving the existing main-thread geometry calculation and limit intact.
+-    if (![NSThread isMainThread]) {
+-        if (atomic_flag_test_and_set(&pending)) return;
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            ame_applyLauncherResolutionToSDLLayer();
+-            atomic_flag_clear(&pending);
+-        });
+-        return;
+-    }
+-    atomic_fetch_sub(&budget, 1);
+-
+-    int tw = 0, th = 0;
+-    if (!ame_eglSurfacePixelSizeFromUIKit(&tw, &th) || tw <= 0 || th <= 0) return;
+-
+-    CALayer *layer = Amethyst_SDL3RenderLayer();
+-    if (layer == nil) return;
+-    if (![layer respondsToSelector:NSSelectorFromString(@"drawableSize")]) return;
++// Match only the selected real window, not utility windows or translated GL.
++static bool ame_sdlNativeVulkanWindow(void *window) {
++    return window != NULL && window == atomic_load(&ame_vulkanWindow);
++}
+ 
+-    CGSize cur = [[layer valueForKey:@"drawableSize"] CGSizeValue];
+-    if (fabs(cur.width - (CGFloat)tw) <= 2.0 && fabs(cur.height - (CGFloat)th) <= 2.0) {
+-        atomic_store(&budget, 0);   // drawable already matches
+-        return;
+-    }
+-    [layer setValue:[NSValue valueWithCGSize:CGSizeMake((CGFloat)tw, (CGFloat)th)]
+-             forKey:@"drawableSize"];
+-    atomic_store(&budget, 0);
+-    NSLog(@"[SDLHook] Vulkan resolution: SDL render layer %.0fx%.0f -> %dx%d "
+-          @"(launcher video.resolution)", cur.width, cur.height, tw, th);
++static uint64_t ame_sdlCreateDensityFlags(uint64_t flags, float requestedScale) {
++    // SDL UIKit uses this flag to derive BOTH the Metal view contentsScale and
++    // the pixel size it reports. Never impose EGL's drawableSize after creation.
++    // Fractional presets have no direct SDL equivalent; don't upgrade them to 3x.
++    if ((flags & AME_SDL_WINDOW_VULKAN) && requestedScale >= 1.0f)
++        flags |= UINT64_C(0x2000); // SDL_WINDOW_HIGH_PIXEL_DENSITY
++    return flags;
+ }
+ 
+ // GL 上下文成功建立 => MC 实际走 GL，撤销 Vulkan 判定，避免 FPS 双重计数
