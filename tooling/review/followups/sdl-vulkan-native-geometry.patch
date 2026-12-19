@@ -20,18 +20,26 @@
  typedef void *(*ame_fn_SDL_CreateWindowWithProperties)(uint32_t props);
  typedef void (*ame_fn_SDL_DestroyWindow)(void *window);
  typedef bool (*ame_fn_SDL_SetWindowSize)(void *window, int w, int h);
-@@ -737,6 +737,10 @@
+@@ -737,6 +737,18 @@
  // 而 points 仍恒为全屏逻辑尺寸（供输入坐标与 GUI 布局），两者解耦，
  // 行为与 GLFW 路径一致：改分辨率只改渲染像素，画面布局不变。
  static bool ame_SDL_GetWindowSizeInPixels(void *window, int *w, int *h) {
 +    // The native Vulkan window's pixel extent belongs to SDL, not our EGL surface.
 +    if (ame_sdlNativeVulkanWindow(window)) {
-+        return ame_real_GetWindowSizeInPixels && ame_real_GetWindowSizeInPixels(window, w, h);
++        if (!ame_real_GetWindowSizeInPixels) return false;
++        if ([NSThread isMainThread]) return ame_real_GetWindowSizeInPixels(window, w, h);
++        // SDL UIKit reads window.view.bounds. Query on the main thread, and
++        // reject a window which stopped being the Vulkan target while queued.
++        __block bool ok = false;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            if (ame_sdlNativeVulkanWindow(window)) ok = ame_real_GetWindowSizeInPixels(window, w, h);
++        });
++        return ok;
 +    }
      int sw = 0, sh = 0;
      if (ame_launcherPixelSize(&sw, &sh)) {
          if (w != NULL) *w = sw;
-@@ -1190,6 +1194,13 @@
+@@ -1190,6 +1202,13 @@
      if (ev->window.type != AME_SDL_EVENT_WINDOW_RESIZED &&
          ev->window.type != AME_SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED &&
          ev->window.type != AME_SDL_EVENT_WINDOW_METAL_VIEW_RESIZED) return;
@@ -45,7 +53,7 @@
  
      // 先判类型再查尺寸：PollEvent 每帧多次调用，非窗口事件零开销。
      int pw = 0, ph = 0;
-@@ -1423,8 +1434,7 @@
+@@ -1423,8 +1442,7 @@
          ame_real_PollEvent =
              (ame_fn_SDL_PollEvent)ame_real_dlsym("SDL_PollEvent");
      }
@@ -55,7 +63,7 @@
      // Task 56：丢弃 MINIMIZED 后取下一条（单事件出口，循环即可）。
      for (;;) {
          bool got = (ame_real_PollEvent != NULL) ? ame_real_PollEvent(event) : false;
-@@ -2141,19 +2151,20 @@
+@@ -2141,19 +2159,20 @@
  // 这里先声明：Clang 下静态函数先用后定义属隐式声明，是 error 不是 warning。
  static void ame_clearVulkanPathForGl(void);
  
@@ -81,7 +89,7 @@
      bool reuse = ame_shouldReusePrimaryWindow();
      if (reuse && ame_primaryWindow != NULL) {
          ame_primaryWindowRefs++;
-@@ -2339,58 +2350,18 @@
+@@ -2339,58 +2358,18 @@
      if (window) atomic_compare_exchange_strong(&ame_vulkanWindow, &window, NULL);
  }
  
