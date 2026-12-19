@@ -15,6 +15,12 @@ cstart=create.index("    static dispatch_once_t ameSdlPathLogged;")
 cend=create.index("    ame_forceEglProfileEs();",cstart)
 create=create[:cstart]+create[cend:]
 query=fn("static bool ame_SDL_GetWindowSizeInPixels(void *window, int *w, int *h) {")
+# Exercise both sides of the actual UIKit main check with a deterministic dispatcher.
+assert query.count("dispatch_sync(dispatch_get_main_queue(), ^{")==1
+assert query.count("[NSThread isMainThread]")==1
+query=query.replace("__block bool","bool").replace("[NSThread isMainThread]","on_main").replace(
+    "dispatch_sync(dispatch_get_main_queue(), ^{", "enter_main(); {").replace(
+    "        });", "        } leave_main();")
 event=fn("static void ame_rewriteWindowSizeEvent(void *event) {")
 poll=fn("static bool ame_SDL_PollEvent(void *event) {")
 select=fn("static bool ame_sdlNativeVulkanWindow(void *window) {")
@@ -42,13 +48,18 @@ static bool real_pixels(bool ok, int *w,int *h){
     if(h) *h=observed_pixel_h;
     return true;
 }
-static bool native_ok=true;
-static bool pixel_query(void *window,int *w,int *h){assert(window==&wnd);return real_pixels(native_ok,w,h);}
+static bool native_ok=true, on_main, invalidate_during_handoff;
+static void enter_main(void);
+static void leave_main(void);
+static bool pixel_query(void *window,int *w,int *h){assert(on_main && window==&wnd);return real_pixels(native_ok,w,h);}
 static bool (*ame_real_GetWindowSizeInPixels)(void *,int *,int *)=pixel_query;
 static bool ame_launcherPixelSize(int *w,int *h){++launcher_queries;*w=2868;*h=1320;return true;}
 static bool ame_eglSurfacePixelSize(int *w,int *h){(void)w;(void)h;assert(0);return false;}
 static bool ame_screenFallbackPixelSize(int *w,int *h){(void)w;(void)h;assert(0);return false;}
 static _Atomic(void *) ame_vulkanWindow;
+static int handoffs;
+static void enter_main(void){assert(!on_main);++handoffs;on_main=true;if(invalidate_during_handoff)atomic_store(&ame_vulkanWindow,NULL);}
+static void leave_main(void){assert(on_main);on_main=false;}
 static int ame_eventRewriteLogBudget=0;
 static bool ame_sdlVulkanWindowActive(void) {return atomic_load(&ame_vulkanWindow)!=NULL;}
 static float resolutionScale;
@@ -101,7 +112,12 @@ int main(void){
     assert(ame_SDL_GetWindowSizeInPixels(&wnd,&w,&h)&&w==956&&h==440);
     assert(ame_SDL_GetWindowSizeInPixels(&wnd,NULL,&h)&&h==440);
     native_ok=false;assert(!ame_SDL_GetWindowSizeInPixels(&wnd,&w,&h));
-    assert(!launcher_queries);
+    assert(!launcher_queries && handoffs==4 && !on_main);
+    native_ok=true;on_main=true;
+    assert(ame_SDL_GetWindowSizeInPixels(&wnd,&w,&h)&&handoffs==4);
+    on_main=false;invalidate_during_handoff=true;
+    assert(!ame_SDL_GetWindowSizeInPixels(&wnd,&w,&h)&&handoffs==5);
+    invalidate_during_handoff=false;atomic_store(&ame_vulkanWindow,&wnd);
     event_test(0x207,956,440,956,440);
     event_test(0x208,0,0,0,0);
     assert(!launcher_queries);
