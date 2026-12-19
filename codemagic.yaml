@@ -1,14 +1,14 @@
-# Build and validate an Air IPA from the reviewed v10 recipe on Codemagic.
+# Build and validate an Air IPA from the reviewed v11 recipe on Codemagic.
 # Manual builds only. No publishing or App Store credentials.
 workflows:
-  air-v10-ios:
-    name: Air v10 iOS (Apple Silicon)
+  air-v11-ios:
+    name: Air v11 iOS (Apple Silicon)
     instance_type: mac_mini_m2
     max_build_duration: 45
     environment:
       xcode: '26.3'
     scripts:
-      - name: Build and verify Air v10
+      - name: Build and verify Air v11
         script: |
           #!/bin/bash
           set -euo pipefail
@@ -296,7 +296,7 @@ workflows:
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-v10-nightly.ipa")
+          artifact = Path("output/Air-v11-nightly.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
               validate_layout = runpy.run_path("tooling/review/check-ipa-layout.py")["validate_ipa_layout"]
@@ -380,9 +380,28 @@ workflows:
               "verified": "built and inspected; no iPhone gameplay test"
           }, indent=2) + "\n")
           PY
-          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v10-nightly.ipa
+          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v11-nightly.ipa
           )
           refresh_recipe_environment
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import zipfile
+          root = Path("output")
+          ipa = root / "Air-v11-nightly.ipa"
+          provenance = root / "build-provenance.json"
+          expected = json.loads(provenance.read_text())["sha256"]
+          with zipfile.ZipFile(root / "Air-v11-for-Files.zip", "w", zipfile.ZIP_STORED) as wrapper:
+              for path in (ipa, provenance):
+                  wrapper.write(path, path.name)
+          with zipfile.ZipFile(root / "Air-v11-for-Files.zip") as wrapper, wrapper.open(ipa.name) as f:
+              digest = hashlib.sha256()
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  digest.update(chunk)
+              assert digest.hexdigest() == expected
+          print("Files ZIP verified against IPA SHA-256:", expected)
+          PY
+
     artifacts:
-      - output/Air-v10-nightly.ipa
-      - output/build-provenance.json
+      - output/Air-v11-for-Files.zip
