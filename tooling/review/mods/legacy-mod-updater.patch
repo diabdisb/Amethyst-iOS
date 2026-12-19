@@ -219,7 +219,7 @@ index 18799277..81df64dc 100644
  /// 对应的本地 ModItem（用于名称显示与文件替换）
 -@property (nonatomic, strong) ModItem *mod;
 +@property (nonatomic, copy) NSString *oldHash;
-+@property (nonatomic, copy) NSString *newHash;
++@property (nonatomic, copy) NSString *incomingHash;
 +@property (nonatomic, copy) NSString *token;
  /// 目标版本（candidateVersions 首个，即最新候选）
  @property (nonatomic, strong) ModVersion *targetVersion;
@@ -271,9 +271,9 @@ index 18799277..81df64dc 100644
 -            request.destinationPath = [tempDir stringByAppendingPathComponent:fileName];
 -            request.taskIdentifier = [NSString stringWithFormat:@"modupdate-%@", [[NSUUID UUID] UUIDString]];
 -            request.allowZipFallbackCheck = YES; // 无 SHA1 时 zip EOCD 兜底
-+            task.newHash = sha1.lowercaseString;
++            task.incomingHash = sha1.lowercaseString;
 +            task.token = NSUUID.UUID.UUIDString;
-+            request.expectedSHA1 = task.newHash;
++            request.expectedSHA1 = task.incomingHash;
 +            request.destinationPath = [tempDir stringByAppendingPathComponent:task.token];
 +            request.taskIdentifier = [@"modupdate-" stringByAppendingString:task.token];
 +            request.allowZipFallbackCheck = NO;
@@ -329,7 +329,7 @@ index 18799277..81df64dc 100644
 +                    NSString *stage=[@".air-stage-" stringByAppendingString:task.token];
 +                    if (linkat(AT_FDCWD,task.tempPath.fileSystemRepresentation,dir,stage.fileSystemRepresentation,0)==0) {
 +                        NSString *backup=[@".air-batch-backup-" stringByAppendingString:task.token];
-+                        if ([airHashAt(dir,stage,&fresh)[@"sha1"] isEqual:task.newHash]) {
++                        if ([airHashAt(dir,stage,&fresh)[@"sha1"] isEqual:task.incomingHash]) {
 +                            changed=airReplaceOneJar(dir,leaf.fileSystemRepresentation,stage.fileSystemRepresentation,
 +                                                   backup.fileSystemRepresentation,&old,&fresh)==0;
 +                            if (changed) unlinkat(dir,backup.fileSystemRepresentation,0);
