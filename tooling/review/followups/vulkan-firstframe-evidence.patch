@@ -1,0 +1,44 @@
+--- a/Natives/SurfaceViewController.m
++++ b/Natives/SurfaceViewController.m
+@@ -1938,10 +1938,13 @@
+           : (ameSdlConsulted > 0 && ameSdlTakenOver == 0) ? "CONSULTED-BUT-NOT-TAKEN-OVER(真·未生效)"
+           : (ameSdlConsulted > 0)          ? "SDL3-HOOK-ACTIVE"
+           :                                  "LIVE-但本场未查 SDL(正常)";
++        // A successful OpenGL probe is not evidence that native Vulkan displayed a frame.
++        const BOOL nativeVulkan = pojavIsActualVulkanPath();
+         const char *ameVerdict =
+-            (ameSwapOK > 0)                ? "FRAMES PRESENTED(swapOK>0)——45s 缺的是首帧通知，不是渲染"
+-          : (ameSwapFail > 0)              ? "PRESENT FAILING(swapFail>0)——交换在跑但一直失败"
+-          :                                  "NEVER PRESENTED(swapOK=0 swapFail=0)——启动未达交换阶段";
++            nativeVulkan                  ? "VULKAN PRESENT NOT MEASURED (GL counters do not apply)"
++          : (ameSwapOK > 0)               ? "GL SWAP SUCCEEDED (first-frame notification missing)"
++          : (ameSwapFail > 0)             ? "GL SWAP FAILED (no successful GL swap)"
++          :                                 "NO GL SWAP OBSERVED (native presentation not measured)";
+ 
+         NSLog(@"[SurfaceViewController] Launch overlay timeout after 45s [SDL-FIRSTFRAME] evidence: "
+               @"%s | 窗口链=%s | dlsym钩子=%s | "
+@@ -1950,19 +1953,17 @@
+               ameVerdict, ameWindowPath, ameHookState,
+               ameSwapOK, ameSwapFail, ameDlsymCalls, ameSdlNames, ameSdlConsulted, ameSdlTakenOver);
+ 
+-        if (ameSwapOK > 0) {
++        if (!nativeVulkan && ameSwapOK > 0) {
+             // 画面确实在出帧（eglSwapBuffers 成功过）——这是通知缺口，按成功路径撤遮罩。
+             NSLog(@"[SDL-FIRSTFRAME] dismissing launch overlay: frames confirmed by swap counter "
+                   @"(notification gap, NOT a launch error)");
+             [strongSelf onFirstFrameRendered];
+             return;
+         }
+-        // ★ [SDL-FIRSTFRAME] 明确写成「超时且未呈现」，不再复用「launch error」文案，
+-        //   也不再把原因归到 'SDL owns the GL context / egl_bridge swap is not used'
+-        //   （该说法未被证实，且已被 26.2=GLFW 装机日志证伪）。
+-        [strongSelf ameDismissLaunchOverlayWithReason:
+-            @"Launch overlay dismissed after 45s timeout: no frame presented (see [SDL-FIRSTFRAME] "
+-            @"evidence line above; cause NOT attributed to 'SDL owns the GL context')"];
++        // GL swap counters cannot tell whether an SDL/Vulkan drawable reached the display.
++        [strongSelf ameDismissLaunchOverlayWithReason:nativeVulkan
++            ? @"Launch overlay timed out: Vulkan frame delivery was not measured."
++            : @"Launch overlay timed out without a successful GL swap."];
+     });
+ }
+ 
