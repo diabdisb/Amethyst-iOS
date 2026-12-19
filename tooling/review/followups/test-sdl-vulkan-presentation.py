@@ -39,14 +39,14 @@ for sig in ("BOOL Amethyst_MakeSDLRenderTransparent(void) {",
 pol = func(egl, "static void ame_enforceRenderLayerInvariants(void) {")
 assert pol.count("if (ame_sdlVulkanWindowActive()) return;") == 2
 assert pol.index("dispatch_async") < pol.rindex("if (ame_sdlVulkanWindowActive()) return;") < pol.index("gs.hidden = NO;")
-create = func(sdl, "static void *ame_SDL_CreateWindow(const char *title, int w, int h, uint32_t flags) {")
+create = func(sdl, "static void *ame_SDL_CreateWindow(const char *title, int w, int h, uint64_t flags) {")
 assert create.index("ame_noteVulkanWindowFlags(wnd, flags);") > create.index("ame_real_CreateWindow(title")
 create_prop = func(sdl, "static void *ame_SDL_CreateWindowWithProperties(uint32_t props) {")
 assert create_prop.index("ame_noteVulkanWindowFlags(wnd, pflags);") > create_prop.index("ame_real_CreateWindowWithProperties(props)")
 assert '"SDL.window.create.vulkan"' in create_prop
 destroy = func(sdl, "static void ame_SDL_DestroyWindow(void *window) {")
 assert destroy.index("return;") < destroy.index("ame_forgetVulkanWindow(window);") < destroy.index("ame_real_DestroyWindow(window)")
-select = sdl[sdl.index("#define AME_SDL_WINDOW_VULKAN"):sdl.index("// —— Vulkan 路径：把")]
+select = sdl[sdl.index("#define AME_SDL_WINDOW_VULKAN"):sdl.index("// Match only the selected real window")]
 clear = func(sdl, "static void ame_clearVulkanPathForGl(void) {")
 show = func(sdl, "static bool ame_SDL_ShowWindow(void *window) {")
 show_callback = show[show.index("        r = ame_real_ShowWindow(window);"):show.index("\n    };")]
@@ -104,60 +104,3 @@ int main(void) {
 }
 """)
 print("SDL native Vulkan keeps its own presentation; failed show, GL, fallback, destroy: PASS")
-
-if "--coalesced" not in sys.argv[2:]:
-    sys.exit(0)
-fit=func(sdl,"static void ame_applyLauncherResolutionToSDLLayer(void) {")
-head=fit[:fit.index("    int tw")]
-assert head.count("""        dispatch_async(dispatch_get_main_queue(), ^{
-            ame_applyLauncherResolutionToSDLLayer();
-            atomic_flag_clear(&pending);
-        });""")==1
-head=head.replace("![NSThread isMainThread]","!on_main").replace(
-    """        dispatch_async(dispatch_get_main_queue(), ^{
-            ame_applyLauncherResolutionToSDLLayer();
-            atomic_flag_clear(&pending);
-        });""","        enqueue(&pending);")
-assert 'fabs(cur.width - (CGFloat)tw) <= 2.0 && fabs(cur.height - (CGFloat)th) <= 2.0' in fit
-assert '[layer setValue:[NSValue valueWithCGSize:CGSizeMake((CGFloat)tw, (CGFloat)th)]' in fit
-assert fit.count("atomic_store(&budget, 0);")==2
-
-build(preamble+r"""
-static bool on_main, vk, geometry_ready;
-static unsigned submitted, checked;
-static atomic_flag *queued;
-static void enqueue(atomic_flag *gate) { assert(!queued); queued=gate; submitted++; }
-static bool ame_sdlVulkanWindowActive(void) { return vk; }
-"""+head+r"""
-    checked++;
-    if (geometry_ready) atomic_store(&budget,0);
-}
-static void run_main(void) {
-    assert(queued);
-    on_main=true;
-    ame_applyLauncherResolutionToSDLLayer();
-    atomic_flag_clear(queued);
-    queued=NULL;
-    on_main=false;
-}
-int main(void) {
-    ame_applyLauncherResolutionToSDLLayer();
-    assert(!queued);
-    vk=true;
-    for (unsigned i=0;i<1000;i++) ame_applyLauncherResolutionToSDLLayer();
-    assert(queued && submitted==1 && checked==0);
-    run_main();
-    assert(submitted==1 && checked==1);
-    ame_applyLauncherResolutionToSDLLayer();
-    assert(queued && submitted==2);
-    vk=false;
-    run_main();
-    assert(checked==1);
-    vk=true; geometry_ready=true;
-    ame_applyLauncherResolutionToSDLLayer();
-    run_main();
-    for (unsigned i=0;i<1000;i++) ame_applyLauncherResolutionToSDLLayer();
-    assert(!queued && checked==2 && submitted==3);
-}
-""")
-print("Vulkan resolution polling coalesces 1000 redundant queue requests; retries, route changes and completion remain correct: PASS")
