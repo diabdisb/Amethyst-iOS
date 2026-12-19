@@ -447,7 +447,40 @@ diff --git a/Natives/installer/modpack/ModpackUtils.m b/Natives/installer/modpac
 index 64a1df3c..151b28f2 100644
 --- a/Natives/installer/modpack/ModpackUtils.m
 +++ b/Natives/installer/modpack/ModpackUtils.m
-@@ -48,22 +48,28 @@ static NSString *ameSafeZipDestination(NSString *fileName, NSString *baseDir) {
+@@ -15,6 +15,21 @@
+ /// @param fileName 已剥离包装根目录的条目相对路径
+ /// @param baseDir  解压根目录（绝对路径）
+ /// @return 安全的绝对目标路径；不安全时返回 nil
++// Foundation can expand /var only for the existing part of a candidate path.
++// Compare the two spellings of the iOS app-data root without changing the write path.
++static NSString *ameZipPathForComparison(NSString *path) {
++    if ([path hasPrefix:@"/private/var/mobile/Containers/Data/Application/"]) {
++        return [path substringFromIndex:[@"/private" length]];
++    }
++    return path;
++}
++
++static BOOL ameZipPathIsInRoot(NSString *destination, NSString *root) {
++    destination = ameZipPathForComparison(destination);
++    root = ameZipPathForComparison(root);
++    return [destination isEqualToString:root] || [destination hasPrefix:[root stringByAppendingString:@"/"]];
++}
++
+ static NSString *ameSafeZipDestination(NSString *fileName, NSString *baseDir) {
+     if (fileName.length == 0 || baseDir.length == 0) return nil;
+ 
+@@ -38,32 +53,38 @@ static NSString *ameSafeZipDestination(NSString *fileName, NSString *baseDir) {
+     NSString *root = [baseDir stringByStandardizingPath];
+ 
+     // 2) 归一化后必须仍在根目录之内（含根目录本身）
+-    if (![dest isEqualToString:root] && ![dest hasPrefix:[root stringByAppendingString:@"/"]]) {
++    if (!ameZipPathIsInRoot(dest, root)) {
+         NSLog(@"[MODPACK-SEC] Rejected zip entry escaping the extraction root: %@ -> %@", fileName, dest);
+         return nil;
+     }
+     return dest;
+ }
+ 
  @implementation ModpackUtils
  
  + (void)archive:(UZKArchive *)archive extractDirectory:(NSString *)dir toPath:(NSString *)path error:(NSError *__autoreleasing*)error {
@@ -480,7 +513,7 @@ index 64a1df3c..151b28f2 100644
          if (!createdDir) {
              *stop = YES;
              return;
-@@ -71,13 +77,14 @@ static NSString *ameSafeZipDestination(NSString *fileName, NSString *baseDir) {
+@@ -71,13 +92,14 @@ static NSString *ameSafeZipDestination(NSString *fileName, NSString *baseDir) {
              return;
          }
  
@@ -586,7 +619,7 @@ new file mode 100644
 index 00000000..cd427010
 --- /dev/null
 +++ b/tests/test_air_pack_play_flow.py
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,44 @@
 +"""Portable wiring tests, not a simulator or an iPhone launch."""
 +from pathlib import Path
 +def code(file):return (Path(__file__).resolve().parents[1]/"Natives"/file).read_text()
@@ -605,6 +638,26 @@ index 00000000..cd427010
 +assert "removeItem" not in x and "withIntermediateDirectories:NO" in x
 +assert "clientOverridesDir" in svc and "An actual extraction failure is fatal" in svc
 +u=code("installer/modpack/ModpackUtils.m");assert "hasPrefix:prefix" in u and "entryError ?: archiveError" in u
++import sys, subprocess, tempfile
++if sys.platform == 'darwin':
++    helpers = u[u.index('static NSString *ameZipPathForComparison'):u.index('static NSString *ameSafeZipDestination')]
++    with tempfile.TemporaryDirectory() as work:
++        source, binary = Path(work)/'zip-path.m', Path(work)/'zip-path'
++        source.write_text('#import <Foundation/Foundation.h>\n' + helpers + r'''
++int main(void) { @autoreleasepool {
++    NSString *root = @"/var/mobile/Containers/Data/Application/example/instance";
++    NSString *other = [@"/private" stringByAppendingString:root];
++    NSString *entry = @"/automodpack/.private/automodpack-known-hosts.json";
++    if (!ameZipPathIsInRoot([other stringByAppendingString:entry], root)) return 1;
++    if (!ameZipPathIsInRoot([root stringByAppendingString:entry], other)) return 2;
++    if (ameZipPathIsInRoot([other stringByAppendingString:@"-different/config.json"], root)) return 3;
++    if (ameZipPathIsInRoot(@"/private/var/mobile/Containers/Data/Application/other/file", root)) return 4;
++    return 0;
++} }
++''')
++        subprocess.run(['xcrun','--sdk','macosx','clang','-fobjc-arc','-framework','Foundation',str(source),'-o',str(binary)], check=True)
++        subprocess.run([str(binary)], check=True)
++        print('PASS: iOS app-data aliases compare within the same extraction root')
 +crash=code("PLCrashView.m");crash=crash.split("- (void)analyzeCrashType {",1)[1].split("- (NSString *)extractLineContaining",1)[0]
 +assert crash.index("AirFabricResolution(")<crash.index("[self isOOMCrash]")
 +launch=code("JavaLauncher.m");assert 'PUSH_MARGV_LITERAL("-Dfabric.noGui=true");' in launch
