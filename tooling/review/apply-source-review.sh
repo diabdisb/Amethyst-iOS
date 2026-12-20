@@ -14,7 +14,8 @@ for patch in \
     followups/pack-path-isolation.patch followups/world-import.patch \
     followups/launcher-wallpaper-idle.patch followups/migration-verifier.patch \
     followups/sdl-vulkan-presentation.patch followups/sdl-vulkan-resolution-coalesce.patch \
-    followups/sdl-vulkan-native-geometry.patch followups/vulkan-firstframe-evidence.patch; do
+    followups/sdl-vulkan-native-geometry.patch followups/vulkan-firstframe-evidence.patch \
+    followups/sdl-vulkan-logical-geometry.patch; do
     git apply --check "$tooling/$patch"
     git apply "$tooling/$patch"
 done

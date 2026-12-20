@@ -21,6 +21,13 @@ assert query.count("[NSThread isMainThread]")==1
 query=query.replace("__block bool","bool").replace("[NSThread isMainThread]","on_main").replace(
     "dispatch_sync(dispatch_get_main_queue(), ^{", "enter_main(); {").replace(
     "        });", "        } leave_main();")
+logical=fn("static bool ame_SDL_GetWindowSize(void *window, int *w, int *h) {")
+# Exercise both sides of the actual UIKit main check with a deterministic dispatcher.
+assert logical.count("dispatch_sync(dispatch_get_main_queue(), ^{")==1
+assert logical.count("[NSThread isMainThread]")==1
+logical=logical.replace("__block bool","bool").replace("[NSThread isMainThread]","on_main").replace(
+    "dispatch_sync(dispatch_get_main_queue(), ^{", "enter_main(); {").replace(
+    "        });", "        } leave_main();")
 event=fn("static void ame_rewriteWindowSizeEvent(void *event) {")
 poll=fn("static bool ame_SDL_PollEvent(void *event) {")
 select=fn("static bool ame_sdlNativeVulkanWindow(void *window) {")
@@ -52,6 +59,8 @@ static bool native_ok=true, on_main, invalidate_during_handoff;
 static void enter_main(void);
 static void leave_main(void);
 static bool pixel_query(void *window,int *w,int *h){assert(on_main && window==&wnd);return real_pixels(native_ok,w,h);}
+static bool logical_query(void *window,int *w,int *h){assert(on_main && window==&wnd);if(w)*w=956;if(h)*h=440;return true;}
+static bool (*ame_real_GetWindowSize)(void *,int *,int *)=logical_query;
 static bool (*ame_real_GetWindowSizeInPixels)(void *,int *,int *)=pixel_query;
 static bool ame_launcherPixelSize(int *w,int *h){++launcher_queries;*w=2868;*h=1320;return true;}
 static bool ame_eglSurfacePixelSize(int *w,int *h){(void)w;(void)h;assert(0);return false;}
@@ -89,7 +98,7 @@ static void *ame_real_dlsym(const char *name){(void)name;return NULL;}
 static bool ame_eventIsWindowMinimized(void *event){(void)event;return false;}
 static void ame_noteDroppedMinimized(void){assert(0);}
 """
-c += "\n".join([select,density,create,query,event,poll])
+c += "\n".join([select,density,create,query,logical,event,poll])
 c+=r"""
 static void event_test(uint32_t type,int x,int y,int want_x,int want_y) {
     queued.window.type=type;queued.window.data1=x;queued.window.data2=y;pending=1;
@@ -121,7 +130,12 @@ int main(void){
     event_test(0x207,956,440,956,440);
     event_test(0x208,0,0,0,0);
     assert(!launcher_queries);
-    event_test(0x206,956,440,2868,1320); // logical touch-coordinate convention unchanged
+    event_test(0x206,956,440,956,440);
+    assert(ame_SDL_GetWindowSize(&wnd,&w,&h)&&w==956&&h==440&&handoffs==6);
+    assert(ame_SDL_GetWindowSize(&gl,&w,&h)&&w==2868&&h==1320);
+    invalidate_during_handoff=true;
+    assert(!ame_SDL_GetWindowSize(&wnd,&w,&h)&&handoffs==7);
+    invalidate_during_handoff=false;atomic_store(&ame_vulkanWindow,&wnd);
     assert(ame_SDL_GetWindowSizeInPixels(&gl,&w,&h)&&w==2868&&h==1320);
     resolutionScale=.75f;
     assert(ame_SDL_CreateWindow("Minecraft",2151,990,requested)==&wnd && observed_flags==requested);

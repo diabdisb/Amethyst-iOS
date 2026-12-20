@@ -1,0 +1,62 @@
+--- a/Natives/sdl3_hook.m
++++ b/Natives/sdl3_hook.m
+@@ -698,6 +698,18 @@
+ }
+ 
+ static bool ame_SDL_GetWindowSize(void *window, int *w, int *h) {
++    // SDL native Vulkan has separate logical and drawable extents. Feeding
++    // the GL bridge's pixel-sized logical window to SDL doubles the density
++    // contract on Retina and disagrees with the actual CAMetalLayer.
++    if (ame_sdlNativeVulkanWindow(window)) {
++        if (!ame_real_GetWindowSize) return false;
++        if ([NSThread isMainThread]) return ame_real_GetWindowSize(window, w, h);
++        __block bool ok = false;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            if (ame_sdlNativeVulkanWindow(window)) ok = ame_real_GetWindowSize(window, w, h);
++        });
++        return ok;
++    }
+     int sw = 0, sh = 0;
+     if (ame_launcherPixelSize(&sw, &sh)) {
+         if (w != NULL) *w = sw;
+@@ -1202,13 +1214,10 @@
+     if (ev->window.type != AME_SDL_EVENT_WINDOW_RESIZED &&
+         ev->window.type != AME_SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED &&
+         ev->window.type != AME_SDL_EVENT_WINDOW_METAL_VIEW_RESIZED) return;
+-    if (ev->window.type != AME_SDL_EVENT_WINDOW_RESIZED && ame_sdlVulkanWindowActive()) {
+-        // Native SDL pixel and Metal notifications are already authoritative.
+-        // Do not call main-thread-only SDL_GetWindowFromID from the JVM poller.
+-        // Keep all physical notifications intact while SDL owns presentation;
+-        // RESIZED remains in the launcher's logical touch-coordinate space.
+-        return;
+-    }
++    // On native Vulkan, RESIZED reports logical units and pixel/Metal
++    // notifications describe the drawable. Preserve both SDL contracts.
++    // No main-thread SDL lookup from the JVM event polling thread.
++    if (ame_sdlVulkanWindowActive()) return;
+ 
+     // 先判类型再查尺寸：PollEvent 每帧多次调用，非窗口事件零开销。
+     int pw = 0, ph = 0;
+--- a/Natives/SurfaceViewController.m
++++ b/Natives/SurfaceViewController.m
+@@ -1945,6 +1945,20 @@
+             [strongSelf onFirstFrameRendered];
+             return;
+         }
++        if (nativeVulkan) {
++            // One main-thread snapshot only; no work on the render/poll path.
++            extern CALayer *Amethyst_SDL3RenderLayer(void);
++            CALayer *layer = Amethyst_SDL3RenderLayer();
++            CAMetalLayer *metal = [layer isKindOfClass:CAMetalLayer.class] ? (CAMetalLayer *)layer : nil;
++            CGSize drawable = metal ? metal.drawableSize : CGSizeZero;
++            BOOL hiddenAncestor = NO;
++            for (CALayer *ancestor = layer; ancestor; ancestor = ancestor.superlayer) {
++                if (ancestor.hidden || ancestor.opacity <= 0.0f) { hiddenAncestor = YES; break; }
++            }
++            NSLog(@"[AirVulkan] timeout layer=%@ attached=%d hiddenInChain=%d drawable=%.0fx%.0f scale=%.2f",
++                  layer ? NSStringFromClass(layer.class) : @"none", (int)(layer.superlayer != nil),
++                  (int)hiddenAncestor, drawable.width, drawable.height, layer.contentsScale);
++        }
+         // GL swap counters cannot tell whether an SDL/Vulkan drawable reached the display.
+         [strongSelf ameDismissLaunchOverlayWithReason:nativeVulkan
+             ? @"Launch overlay timed out: Vulkan frame delivery was not measured."
