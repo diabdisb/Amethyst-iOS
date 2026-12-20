@@ -1,0 +1,424 @@
+name: Air SkyBlock compatibility iOS
+
+on:
+  push:
+    branches: [air-v12-narrator-compat]
+    paths: ['.github/workflows/skyblock-compat-ios.yml', 'tooling/narrator/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: air-skyblock-compat-ios
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build on ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # v8's Intel host successfully produced the arm64 iPhone package.
+          # Avoid two simultaneous builds of the same target.
+          - runner: macos-15-intel
+            label: intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      GIT_LFS_SKIP_SMUDGE: '1'
+      BUILD_MOBILEGL: '0'
+      HOST_POOL: ${{ matrix.label }}
+      AIR_SOURCE: '76baae8bb3bd2bef1cd8a92428bfadd0ecfd0fca'
+    steps:
+      - name: Check out build recipe
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Test IPA structure policy
+        run: python3 tooling/review/test-ipa-layout.py
+
+      - name: Check out pinned Amethyst/Air source
+        uses: actions/checkout@v4
+        with:
+          repository: herbrine8403/Amethyst-iOS-MyRemastered
+          ref: 76baae8bb3bd2bef1cd8a92428bfadd0ecfd0fca
+          path: air-src
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Java 25 for the desktop menu guard
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Build and verify the desktop menu guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          out="$PWD/air-src/Natives/resources/air-desktop-menu-guard.jar"
+          printf 'Premain-Class: air.compat.DesktopMenuGuard\n' > "$temp/manifest"
+          printf 'AIR_TEST_JAVA_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
+          javac --release 25 -d "$temp/agent" tooling/DesktopMenuGuard.java
+          jar --create --file "$out" --manifest "$temp/manifest" -C "$temp/agent" .
+          cat > "$temp/MacosUtil.java" <<'JAVA'
+          package com.mojang.blaze3d.platform;
+          public class MacosUtil {
+              static int calls;
+              static void disableCloseWindowMenuItem() { calls += 1; }
+              static void setCtrlClickEmulatesRightClick(boolean value) { calls += 2; }
+              static void setFullscreenMenuVisibility(boolean value) { calls += 4; }
+              static void disableCloseWindowMenuItem(int value) { calls += value; }
+              public static void main(String[] args) {
+                  disableCloseWindowMenuItem();
+                  setCtrlClickEmulatesRightClick(true);
+                  setFullscreenMenuVisibility(true);
+                  disableCloseWindowMenuItem(16);
+                  if (calls != Integer.parseInt(args[0])) throw new AssertionError(calls);
+              }
+          }
+          JAVA
+          javac -d "$temp/test" "$temp/MacosUtil.java"
+          target=com.mojang.blaze3d.platform.MacosUtil
+          java -Xverify:all -cp "$temp/test" "$target" 23
+          java -Xverify:all "-javaagent:$out=desktop" -cp "$temp/test" "$target" 23
+          java -Xverify:all "-javaagent:$out=ios" -cp "$temp/test" "$target" 16
+
+      - name: Set up Java 8 build tools
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '8'
+
+      - name: Prepare macOS toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          for xcode in /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.app; do
+            if [[ -d "$xcode" ]]; then sudo xcode-select -s "$xcode/Contents/Developer"; break; fi
+          done
+          uname -m
+          xcodebuild -version
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          printf 'SDKPATH=%s\n' "$sdk" >> "$GITHUB_ENV"
+          brew install make
+          brew_log="$(mktemp)"
+          if ! brew install ldid > "$brew_log" 2>&1; then
+            cat "$brew_log"
+            # The Intel image can fail to link the global openssl command even
+            # after both the library and ldid installed in their own prefixes.
+            if ! grep -Fq 'Could not symlink bin/openssl' "$brew_log" ||
+               ! grep -Fq 'is a symlink belonging to openssl@1.1' "$brew_log"; then
+              exit 1
+            fi
+          else
+            cat "$brew_log"
+          fi
+          rm -f "$brew_log"
+          make_bin="$(brew --prefix make)/bin"
+          ldid_bin="$(brew --prefix ldid)/bin"
+          test -x "$make_bin/gmake"
+          test -x "$ldid_bin/ldid"
+          "$make_bin/gmake" --version
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          printf 'int main(void) { return 0; }\n' > "$smoke/probe.c"
+          xcrun --sdk macosx clang "$smoke/probe.c" -o "$smoke/probe"
+          "$ldid_bin/ldid" -S "$smoke/probe"
+          "$smoke/probe"
+          printf '%s\n%s\n' "$make_bin" "$ldid_bin" >> "$GITHUB_PATH"
+
+      - name: Verify the 26.4 shader compatibility inputs
+        working-directory: air-src
+        run: |
+          test "$(git rev-parse HEAD)" = "$AIR_SOURCE"
+          python3 scripts/verify_264_spv_shim.py
+
+      - name: Apply and test the mobile changes
+        working-directory: air-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --check ../mobile-controls/mobile-v1.patch
+          git apply ../mobile-controls/mobile-v1.patch
+          git apply --check ../maintenance/issue-fixes-v2.patch
+          git apply ../maintenance/issue-fixes-v2.patch
+          git apply --check ../maintenance/download-ui-v3.patch
+          git apply ../maintenance/download-ui-v3.patch
+          python3 scripts/mobile_controls/verify_download_ui_v3.py .
+          python3 scripts/mobile_controls/verify_issue_fixes.py .
+          python3 scripts/mobile_controls/verify_mobile.py .
+          python3 scripts/mobile_controls/test_air_touch_cancel.py Natives/SurfaceViewController.m
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          python3 scripts/mobile_controls/presets.py "$temp"
+          for preset in crosshair-joystick-v1.json crosshair-dpad-v1.json; do
+            cmp "$temp/$preset" "Natives/resources/controlmap/$preset"
+          done
+
+      - name: Build signed JNA 5.13 for iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n tooling/build-ios-jna.sh
+          bash tooling/build-ios-jna.sh "$PWD/air-src/Natives/resources/Frameworks/libairjnidispatch513.dylib" "$PWD/air-src/Natives/resources/ThirdPartyNotices"
+
+      - name: Apply and test Modrinth and launcher cleanup
+        working-directory: air-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          for patch in remove-ai quiet-startup modrinth-packs pack-preflight inventory-shift; do
+            git apply --check "../tooling/v8/$patch.patch"
+            git apply "../tooling/v8/$patch.patch"
+          done
+          python3 ../tooling/v8/quiet-updates.py .
+          python3 scripts/mobile_controls/verify_no_ai.py .
+          python3 scripts/mobile_controls/test_shift_click.py .
+          if grep -Eq 'showTranslationNoticeIfNeeded|amePresentVersionIsolationWizardIfNeeded|performStartupCheckFromPresenter' Natives/SceneDelegate.m; then
+            echo "Optional startup modal still enabled" >&2
+            exit 1
+          fi
+          grep -q checkForUpdateFromSettings Natives/LauncherPreferencesViewController.m
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation scripts/mobile_controls/test_air_pack_file.m -o "$temp/pack-file"
+          "$temp/pack-file"
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I Natives tests/air_pack_requirements.m -o "$temp/pack-requirements"
+          "$temp/pack-requirements"
+          cc -std=c99 -I Natives tests/air_runtime_choice.c -o "$temp/runtime-choice"
+          "$temp/runtime-choice"
+
+      - name: Apply and test Air v9 startup fixes
+        working-directory: air-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          for patch in download-and-package metallum-reporter pack-launch session-resume one-instance-mod; do
+            git apply --check "../tooling/v9/$patch.patch"
+            git apply "../tooling/v9/$patch.patch"
+          done
+          python3 ../tooling/v9/jna/apply.py .
+          python3 ../tooling/v9/java/patch-java.py .
+          python3 ../tooling/v9/check-download-and-package.py .
+          testdir="$(mktemp -d)"
+          trap 'rm -rf "$testdir"' EXIT
+          cc -std=c99 -I Natives tests/air_fabric_diagnosis.c -o "$testdir/fabric-diagnosis"
+          "$testdir/fabric-diagnosis"
+          cc -std=gnu99 -I ../tooling/v9/java ../tooling/v9/java/test-preflight.c -o "$testdir/java-preflight"
+          (cd "$testdir" && ./java-preflight)
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I Natives tests/air_pack_requirements.m -o "$testdir/pack-requirements"
+          "$testdir/pack-requirements"
+          python3 tests/test_air_pack_play_flow.py
+          python3 ../tooling/v9/test_session_resume.py .
+          python3 scripts/mobile_controls/test_shift_click.py .
+          cc -std=c99 -I Natives tests/air_one_mod_swap.c -o "$testdir/mod-swap"
+          (cd "$testdir" && ./mod-swap)
+          xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I Natives tests/air_one_mod_plan.m -o "$testdir/mod-plan"
+          "$testdir/mod-plan"
+          export JAVA_HOME="$AIR_TEST_JAVA_HOME"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          python3 ../tooling/v9/test-metallum-reporter.py .
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.13.0/jna-5.13.0.jar \
+            -o "$testdir/jna-5.13.0.jar"
+          python3 ../tooling/v9/jna/test_game_launch.py . "$testdir/jna-5.13.0.jar"
+
+      - name: Apply and test the source-review fixes
+        working-directory: air-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ../tooling/review/apply-source-review.sh
+          export JAVA_HOME="$AIR_TEST_JAVA_HOME"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash ../tooling/review/test-source-review.sh
+          git apply --check ../tooling/narrator/ios-narrator.patch
+          git apply ../tooling/narrator/ios-narrator.patch
+          mkdir -p JavaApp/libs/compile-only
+          slf=JavaApp/libs/compile-only/slf4j-api-2.0.17.jar
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar -o "$slf"
+          printf '%s  %s\n' 7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832 "$slf" | shasum -a 256 -c -
+          bash ../tooling/narrator/test-ios-narrator.sh "$slf"
+
+      - name: Stage verified MoltenVK 1.4.2 for iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+            https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar \
+            -o "$temp/MoltenVK-ios.tar"
+          printf '%s  %s\n' b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1 "$temp/MoltenVK-ios.tar" | shasum -a 256 -c -
+          native=MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework/MoltenVK
+          tar -xf "$temp/MoltenVK-ios.tar" -C "$temp" "$native"
+          target=air-src/Natives/resources/Frameworks/libMoltenVK.dylib
+          test -f "$target" && test ! -L "$target"
+          test "$(xcrun lipo -archs "$temp/$native")" = arm64
+          xcrun vtool -show-build "$temp/$native" | grep -E 'platform +IOS'
+          old_id="$(otool -D "$target" | tail -n 1)"
+          new_id="$(otool -D "$temp/$native" | tail -n 1)"
+          test "$old_id" = "$new_id"
+          xcrun nm -gU "$temp/$native" > "$temp/exports"
+          grep -Eq ' _vkGetInstanceProcAddr$' "$temp/exports"
+          grep -Eq ' _vkCreateGraphicsPipelines$' "$temp/exports"
+          /usr/bin/install -m 755 "$temp/$native" "$target"
+          /usr/bin/codesign --force --sign - "$target"
+          /usr/bin/codesign --verify --strict "$target"
+          notice=air-src/Natives/resources/ThirdPartyNotices/MoltenVK-LICENSE.txt
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            https://raw.githubusercontent.com/KhronosGroup/MoltenVK/v1.4.2/LICENSE -o "$notice"
+          test "$(git hash-object "$notice")" = d645695673349e3947e8e5ae42332d0ac3164cd7
+
+      - name: Compile a new IPA from source
+        working-directory: air-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SLIMMED=0
+          export BOOTJDK="$JAVA_HOME/bin"
+          # The generic Mach-O rewrite removes JNA's verified signature. Restore the
+          # original, already-targeted iOS binary after that rewrite and before ZIP.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('Makefile')
+          source = path.read_text()
+          anchor = "\techo '[Amethyst v$(VERSION)] payload - end'"
+          if source.count(anchor) != 1:
+              raise SystemExit('Packaging hook changed; refusing to alter the wrong recipe')
+          src = '$(SOURCEDIR)/Natives/resources/Frameworks/libairjnidispatch513.dylib'
+          dst = '$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/Frameworks/libairjnidispatch513.dylib'
+          install = f'\t/usr/bin/install -m 755 "{src}" "{dst}"\n\t/usr/bin/codesign --verify --strict "{dst}"\n'
+          vk_src = '$(SOURCEDIR)/Natives/resources/Frameworks/libMoltenVK.dylib'
+          vk_dst = '$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/Frameworks/libMoltenVK.dylib'
+          install += f'\t/usr/bin/install -m 755 "{vk_src}" "{vk_dst}"\n\t/usr/bin/codesign --verify --strict "{vk_dst}"\n'
+          path.write_text(source.replace(anchor, install + anchor))
+          PY
+          gmake -j"$(sysctl -n hw.ncpu)" package PLATFORM=2 PACKAGE_RUNTIME_ZIP=0
+
+      - name: Verify package and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, io, json, os, plistlib, runpy, shutil, subprocess, tempfile, zipfile
+
+          paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
+          if len(paths) != 1:
+              raise SystemExit(f"Expected one sideload IPA, found {paths}")
+          artifact = Path("output/Air-v12-SkyBlock.ipa")
+          shutil.copyfile(paths[0], artifact)
+          with zipfile.ZipFile(artifact) as ipa:
+              validate_layout = runpy.run_path("tooling/review/check-ipa-layout.py")["validate_ipa_layout"]
+              plist_path = validate_layout(ipa)
+              metadata = plistlib.loads(ipa.read(plist_path))
+              bundle_id = metadata["CFBundleIdentifier"]
+              if bundle_id != "com.air-devs.air":
+                  raise SystemExit(f"Unexpected bundle ID: {bundle_id}")
+              executable = plist_path.rsplit("/", 1)[0] + "/" + metadata["CFBundleExecutable"]
+              with tempfile.TemporaryDirectory() as temp:
+                  binary = Path(temp, "app-binary")
+                  binary.write_bytes(ipa.read(executable))
+                  archs = subprocess.check_output(["xcrun", "lipo", "-archs", str(binary)], text=True).split()
+                  if archs != ["arm64"]:
+                      raise SystemExit(f"Expected an arm64 iPhone executable, found {archs}")
+              app_dir = plist_path.rsplit("/", 1)[0]
+              with zipfile.ZipFile(io.BytesIO(ipa.read(app_dir + "/libs/launcher.jar"))) as launcher:
+                  if not launcher.read("net/kdt/pojavlaunch/AirSignedJna.class"):
+                      raise SystemExit("Packaged launcher lacks the verified JNA selector")
+              for major in (8, 17, 21, 25):
+                  runtime = f"{app_dir}/java_runtimes/java-{major}-openjdk"
+                  if not ipa.read(runtime + "/release") or not ipa.getinfo(runtime + "/lib/server/libjvm.dylib").file_size:
+                      raise SystemExit(f"Missing packaged Java {major} runtime")
+              jna_path = app_dir + "/Frameworks/libairjnidispatch513.dylib"
+              guard = "air-desktop-menu-guard.jar"
+              if ipa.read(app_dir + "/" + guard) != Path("air-src/Natives/resources", guard).read_bytes():
+                  raise SystemExit("Packaged desktop menu guard differs from tested JAR")
+              vk_name = "libMoltenVK.dylib"
+              vk_bytes = ipa.read(app_dir + "/Frameworks/" + vk_name)
+              if vk_bytes != Path("air-src/Natives/resources/Frameworks", vk_name).read_bytes():
+                  raise SystemExit("Packaged MoltenVK differs from the verified release")
+              with tempfile.TemporaryDirectory() as temp:
+                  mvk = Path(temp, vk_name)
+                  mvk.write_bytes(vk_bytes)
+                  subprocess.run(["codesign", "--verify", "--strict", str(mvk)], check=True)
+              for license_file in ("JNA-LICENSE.txt", "libffi-LICENSE.txt", "MoltenVK-LICENSE.txt"):
+                  if not ipa.read(app_dir + "/ThirdPartyNotices/" + license_file):
+                      raise SystemExit(f"Empty third-party notice: {license_file}")
+              with tempfile.TemporaryDirectory() as temp:
+                  dylib = Path(temp, "libairjnidispatch513.dylib")
+                  dylib.write_bytes(ipa.read(jna_path))
+                  built_jna = Path("air-src/Natives/resources/Frameworks/libairjnidispatch513.dylib")
+                  if dylib.read_bytes() != built_jna.read_bytes():
+                      raise SystemExit("Packaged JNA differs from the verified source build")
+                  jna_archs = subprocess.check_output(["xcrun", "lipo", "-archs", str(dylib)], text=True).split()
+                  jna_platform = subprocess.check_output(["xcrun", "vtool", "-show-build", str(dylib)], text=True)
+                  if jna_archs != ["arm64"] or "platform IOS" not in " ".join(jna_platform.split()):
+                      raise SystemExit("Packaged JNA is not device iOS ARM64")
+                  subprocess.run(["codesign", "--verify", "--strict", str(dylib)], check=True)
+              for preset in ("crosshair-joystick-v1.json", "crosshair-dpad-v1.json"):
+                  path = plist_path.rsplit("/", 1)[0] + "/controlmap/" + preset
+                  expected = Path("air-src/Natives/resources/controlmap", preset).read_bytes()
+                  if ipa.read(path) != expected:
+                      raise SystemExit(f"Unexpected packaged preset: {preset}")
+          with artifact.open("rb") as file:
+              digest = hashlib.file_digest(file, "sha256").hexdigest()
+          Path("output/build-provenance.json").write_text(json.dumps({
+              "target_minecraft": "26.4", "bundle_id": bundle_id,
+              "app_version": metadata.get("CFBundleShortVersionString"),
+              "air_source_commit": os.environ["AIR_SOURCE"],
+              "recipe_commit": os.environ["GITHUB_SHA"],
+              "jna_native_abi": "6.1.6",
+              "moltenvk_release": "v1.4.2",
+              "jna_upstream_commit": "4962fd7758493b7395e86578705d8a32f6238872",
+              "build_host_pool": os.environ["HOST_POOL"],
+              "build_host_arch": os.environ.get("RUNNER_ARCH"),
+              "app_archs": archs,
+              "maintenance_patch_sha256": hashlib.sha256(Path("maintenance/issue-fixes-v2.patch").read_bytes()).hexdigest(),
+              "download_ui_patch_sha256": hashlib.sha256(Path("maintenance/download-ui-v3.patch").read_bytes()).hexdigest(),
+              "mobile_patch_sha256": hashlib.sha256(Path("mobile-controls/mobile-v1.patch").read_bytes()).hexdigest(),
+              "recipe_input_sha256": {
+                  str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                  for path in sorted([Path(".github/workflows/minecraft-26.4-ios.yml"),
+                                      Path("tooling/build-ios-jna.sh"), Path("tooling/DesktopMenuGuard.java"),
+                                      Path("mobile-controls/mobile-v1.patch"),
+                                      *Path("maintenance").glob("*.patch"), *Path("tooling/v8").glob("*"),
+                                      *Path("tooling/v9").rglob("*"), *Path("tooling/review").rglob("*")])
+                  if path.is_file() and "__pycache__" not in path.parts
+              },
+              "run_id": os.environ["GITHUB_RUN_ID"], "sha256": digest,
+              "verified": "built and inspected; no iPhone gameplay test"
+          }, indent=2) + "\n")
+          PY
+          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v12-SkyBlock.ipa
+
+      - name: Verify the iPhone Files ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd output
+            zip -0 Air-v12-SkyBlock-for-Files.zip Air-v12-SkyBlock.ipa build-provenance.json
+            expected=$(python3 -c 'import json; print(json.load(open("build-provenance.json"))["sha256"])')
+            actual=$(unzip -p Air-v12-SkyBlock-for-Files.zip Air-v12-SkyBlock.ipa | shasum -a 256 | awk '{print $1}')
+            test "$expected" = "$actual"
+            echo "Files ZIP verified against IPA SHA-256: $actual"
+          )
+
+      - name: Upload Files ZIP and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: Air-v12-SkyBlock-for-Files
+          path: output/Air-v12-SkyBlock-for-Files.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
