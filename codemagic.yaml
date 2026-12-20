@@ -2,7 +2,7 @@
 # Manual builds only. No publishing or App Store credentials.
 workflows:
   air-v12-ios:
-    name: Air v12 iOS (Apple Silicon)
+    name: Air v12 SkyBlock compatibility (Apple Silicon)
     instance_type: mac_mini_m2
     max_build_duration: 45
     environment:
@@ -227,6 +227,14 @@ workflows:
           export JAVA_HOME="$AIR_TEST_JAVA_HOME"
           export PATH="$JAVA_HOME/bin:$PATH"
           bash ../tooling/review/test-source-review.sh
+          git apply --check ../tooling/narrator/ios-narrator.patch
+          git apply ../tooling/narrator/ios-narrator.patch
+          mkdir -p JavaApp/libs/compile-only
+          slf=JavaApp/libs/compile-only/slf4j-api-2.0.17.jar
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar -o "$slf"
+          printf '%s  %s\n' 7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832 "$slf" | shasum -a 256 -c -
+          bash ../tooling/narrator/test-ios-narrator.sh "$slf"
           )
           refresh_recipe_environment
           printf '\n== %s ==\n' 'Stage verified MoltenVK 1.4.2 for iOS'
@@ -373,7 +381,7 @@ workflows:
                                       Path("tooling/build-ios-jna.sh"), Path("tooling/DesktopMenuGuard.java"),
                                       Path("mobile-controls/mobile-v1.patch"),
                                       *Path("maintenance").glob("*.patch"), *Path("tooling/v8").glob("*"),
-                                      *Path("tooling/v9").rglob("*"), *Path("tooling/review").rglob("*")])
+                                      *Path("tooling/v9").rglob("*"), *Path("tooling/review").rglob("*"), *Path("tooling/narrator").rglob("*")])
                   if path.is_file() and "__pycache__" not in path.parts
               },
               "run_id": os.environ["GITHUB_RUN_ID"], "sha256": digest,
@@ -392,10 +400,10 @@ workflows:
           ipa = root / "Air-v12-nightly.ipa"
           provenance = root / "build-provenance.json"
           expected = json.loads(provenance.read_text())["sha256"]
-          with zipfile.ZipFile(root / "Air-v12-for-Files.zip", "w", zipfile.ZIP_STORED) as wrapper:
+          with zipfile.ZipFile(root / "Air-v12-SkyBlock-for-Files.zip", "w", zipfile.ZIP_STORED) as wrapper:
               for path in (ipa, provenance):
                   wrapper.write(path, path.name)
-          with zipfile.ZipFile(root / "Air-v12-for-Files.zip") as wrapper, wrapper.open(ipa.name) as f:
+          with zipfile.ZipFile(root / "Air-v12-SkyBlock-for-Files.zip") as wrapper, wrapper.open(ipa.name) as f:
               digest = hashlib.sha256()
               for chunk in iter(lambda: f.read(1024 * 1024), b""):
                   digest.update(chunk)
@@ -404,4 +412,4 @@ workflows:
           PY
 
     artifacts:
-      - output/Air-v12-for-Files.zip
+      - output/Air-v12-SkyBlock-for-Files.zip

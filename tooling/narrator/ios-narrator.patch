@@ -1,0 +1,25 @@
+--- a/JavaApp/src/launcher/com/mojang/text2speech/Narrator.java
++++ b/JavaApp/src/launcher/com/mojang/text2speech/Narrator.java
+@@ -1,4 +1,6 @@
+ package com.mojang.text2speech;
++
++import org.slf4j.LoggerFactory;
+ 
+ public interface Narrator {
+     void say(final String msg, final boolean interrupt);
+@@ -62,7 +64,14 @@
+     }
+ 
+     static Narrator getNarrator() {
+-        return new NarratorDummy();
++        try {
++            return new NarratorDummy();
++        } catch (RuntimeException failure) {
++            // Keep the vanilla SLF4J call at this site. Mods such as Skyblock API
++            // wrap this call to suppress narrator noise; it need not run on iOS.
++            LoggerFactory.getLogger(Narrator.class).error("Failed to initialize the narrator", failure);
++            throw failure;
++        }
+     }
+ 
+     static void setJNAPath(String sep) {
