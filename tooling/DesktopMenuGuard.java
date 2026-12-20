@@ -57,7 +57,9 @@ public final class DesktopMenuGuard {
             @Override
             public byte[] transform(ClassLoader loader, String name, Class<?> previous,
                                     ProtectionDomain domain, byte[] bytes) {
-                if (previous != null || (!TARGET.equals(name) && !SKY_CLOCK.equals(name))) return null;
+                if (previous != null) return null;
+                if (SqliteAdapter.TARGET.equals(name)) return SqliteAdapter.transform(loader, bytes);
+                if (!TARGET.equals(name) && !SKY_CLOCK.equals(name)) return null;
                 boolean isClock = SKY_CLOCK.equals(name);
                 var file = ClassFile.of();
                 var input = file.parse(bytes);

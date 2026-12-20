@@ -36,6 +36,11 @@ before('    PUSH_MARGV_FORMAT(@"-javaagent:%@/patchjna_agent.jar=", librariesPat
                 }
                 if (hourCycle) PUSH_MARGV_FORMAT(@"-Dair.ios.hourCycle=%d", hourCycle);
             }
+            NSString *sqliteFramework = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/AirSQLiteJDBC.framework"];
+            NSString *sqliteBinary = [sqliteFramework stringByAppendingPathComponent:@"AirSQLiteJDBC"];
+            if ([fm fileExistsAtPath:sqliteBinary]) {
+                PUSH_MARGV_FORMAT(@"-Dair.ios.sqlite3534.path=%@", sqliteFramework);
+            }
             PUSH_MARGV_FORMAT(@"-javaagent:%@=ios", guard);
             NSLog(@"[Air iOS] Enabled desktop menu guard for Java %d", feature);
         } else if (minVersion >= 25) {

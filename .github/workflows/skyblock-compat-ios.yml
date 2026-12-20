@@ -64,7 +64,7 @@ jobs:
           out="$PWD/air-src/Natives/resources/air-desktop-menu-guard.jar"
           printf 'Premain-Class: air.compat.DesktopMenuGuard\n' > "$temp/manifest"
           printf 'AIR_TEST_JAVA_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
-          javac --release 25 -d "$temp/agent" tooling/DesktopMenuGuard.java
+          javac --release 25 -d "$temp/agent" tooling/DesktopMenuGuard.java tooling/ios-sqlite/SqliteAdapter.java
           jar --create --file "$out" --manifest "$temp/manifest" -C "$temp/agent" .
           cat > "$temp/MacosUtil.java" <<'JAVA'
           package com.mojang.blaze3d.platform;

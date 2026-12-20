@@ -3,7 +3,7 @@ name: Air Java-only compatibility test
 on:
   push:
     branches: [minecraft-26.4-ios]
-    paths: ['.github/workflows/air-java-compat.yml', 'tooling/DesktopMenuGuard.java']
+    paths: ['.github/workflows/air-java-compat.yml', 'tooling/DesktopMenuGuard.java', 'tooling/ios-sqlite/**']
   workflow_dispatch:
 
 permissions:
@@ -33,7 +33,7 @@ jobs:
           mkdir -p output
           out="$PWD/output/air-desktop-menu-guard.jar"
           printf 'Premain-Class: air.compat.DesktopMenuGuard\n' > "$temp/manifest"
-          javac --release 25 -d "$temp/agent" tooling/DesktopMenuGuard.java
+          javac --release 25 -d "$temp/agent" tooling/DesktopMenuGuard.java tooling/ios-sqlite/SqliteAdapter.java
           jar --create --file "$out" --manifest "$temp/manifest" -C "$temp/agent" .
           cat > "$temp/MacosUtil.java" <<'JAVA'
           package com.mojang.blaze3d.platform;

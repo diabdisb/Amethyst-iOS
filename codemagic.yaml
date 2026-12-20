@@ -13,7 +13,7 @@ workflows:
           #!/bin/bash
           set -euo pipefail
           cd "${CM_BUILD_DIR:?}"
-          test "$(git rev-parse HEAD:.github/workflows/minecraft-26.4-ios.yml)" = e97975644fbb7ef96c67945f94ed597fe0ec99d9
+          test "$(git rev-parse HEAD:.github/workflows/minecraft-26.4-ios.yml)" = 358b2454866db22c88317c4e53c554baa932b976
           test "$(git rev-parse HEAD:tooling/v9/pack-launch.patch)" = be1941a8966925063da160d2c5542318ae47a20b
           export GIT_LFS_SKIP_SMUDGE=1 BUILD_MOBILEGL=0 HOST_POOL=codemagic-m2
           export AIR_SOURCE=76baae8bb3bd2bef1cd8a92428bfadd0ecfd0fca
@@ -57,7 +57,7 @@ workflows:
           out="$PWD/air-src/Natives/resources/air-desktop-menu-guard.jar"
           printf 'Premain-Class: air.compat.DesktopMenuGuard\n' > "$temp/manifest"
           printf 'AIR_TEST_JAVA_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
-          javac --release 25 -d "$temp/agent" tooling/DesktopMenuGuard.java
+          javac --release 25 -d "$temp/agent" tooling/DesktopMenuGuard.java tooling/ios-sqlite/SqliteAdapter.java
           jar --create --file "$out" --manifest "$temp/manifest" -C "$temp/agent" .
           cat > "$temp/MacosUtil.java" <<'JAVA'
           package com.mojang.blaze3d.platform;
@@ -270,6 +270,10 @@ workflows:
           refresh_recipe_environment
           printf '\n== %s ==\n' 'Compile a new IPA from source'
           (
+          if [[ -n "${AIR_IOS_SIGN_IDENTITY:-}" ]]; then
+            JAVA_HOME="$AIR_TEST_JAVA_HOME" python3 tooling/ios-sqlite/build.py "$state/sqlite-adapter" \
+              --cache "$state/sqlite-source" --sign-identity "$AIR_IOS_SIGN_IDENTITY"
+          fi
           cd 'air-src'
           set -euo pipefail
           export SLIMMED=0
@@ -289,6 +293,14 @@ workflows:
           vk_src = '$(SOURCEDIR)/Natives/resources/Frameworks/libMoltenVK.dylib'
           vk_dst = '$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/Frameworks/libMoltenVK.dylib'
           install += f'\t/usr/bin/install -m 755 "{vk_src}" "{vk_dst}"\n\t/usr/bin/codesign --verify --strict "{vk_dst}"\n'
+          import os
+          if os.getenv('AIR_IOS_SIGN_IDENTITY'):
+              staging = Path(os.environ['GITHUB_ENV']).parent / 'sqlite-adapter'
+              target = '$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app'
+              framework = 'AirSQLiteJDBC.framework'
+              install += f'\t/bin/cp -R "{staging}/{framework}" "{target}/Frameworks/"\n'
+              install += f'\t/bin/cp -R "{staging}/SQLiteNotices" "{target}/ThirdPartyNotices/"\n'
+              install += f'\t/usr/bin/codesign --verify --strict "{target}/Frameworks/{framework}"\n'
           path.write_text(source.replace(anchor, install + anchor))
           PY
           gmake -j"$(sysctl -n hw.ncpu)" package PLATFORM=2 PACKAGE_RUNTIME_ZIP=0
@@ -329,6 +341,23 @@ workflows:
                   runtime = f"{app_dir}/java_runtimes/java-{major}-openjdk"
                   if not ipa.read(runtime + "/release") or not ipa.getinfo(runtime + "/lib/server/libjvm.dylib").file_size:
                       raise SystemExit(f"Missing packaged Java {major} runtime")
+              sqlite_prefix = app_dir + "/Frameworks/AirSQLiteJDBC.framework/"
+              sqlite_binary = sqlite_prefix + "AirSQLiteJDBC"
+              if os.getenv("AIR_IOS_SIGN_IDENTITY"):
+                  if sqlite_binary not in ipa.namelist():
+                      raise SystemExit("Requested native SQLite adapter is missing")
+                  stage = Path(os.environ["GITHUB_ENV"]).parent / "sqlite-adapter" / "AirSQLiteJDBC.framework"
+                  with tempfile.TemporaryDirectory() as folder:
+                      extracted = Path(folder) / "AirSQLiteJDBC.framework"
+                      for name in (n for n in ipa.namelist() if n.startswith(sqlite_prefix) and not n.endswith("/")):
+                          rel = name.removeprefix(sqlite_prefix)
+                          target = extracted / rel
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          target.write_bytes(ipa.read(name))
+                          target.chmod((stage / rel).stat().st_mode & 0o777)
+                      subprocess.run(["codesign", "--verify", "--strict", str(extracted)], check=True)
+              elif sqlite_binary in ipa.namelist():
+                  raise SystemExit("Unexpected SQLite adapter: no Apple signing identity was configured")
               jna_path = app_dir + "/Frameworks/libairjnidispatch513.dylib"
               guard = "air-desktop-menu-guard.jar"
               if ipa.read(app_dir + "/" + guard) != Path("air-src/Natives/resources", guard).read_bytes():
@@ -382,7 +411,7 @@ workflows:
                                       Path("tooling/build-ios-jna.sh"), Path("tooling/DesktopMenuGuard.java"),
                                       Path("mobile-controls/mobile-v1.patch"),
                                       *Path("maintenance").glob("*.patch"), *Path("tooling/v8").glob("*"),
-                                      *Path("tooling/v9").rglob("*"), *Path("tooling/review").rglob("*"), *Path("tooling/narrator").rglob("*")])
+                                      *Path("tooling/v9").rglob("*"), *Path("tooling/review").rglob("*"), *Path("tooling/narrator").rglob("*"), *Path("tooling/ios-sqlite").rglob("*")])
                   if path.is_file() and "__pycache__" not in path.parts
               },
               "run_id": os.environ["GITHUB_RUN_ID"], "sha256": digest,

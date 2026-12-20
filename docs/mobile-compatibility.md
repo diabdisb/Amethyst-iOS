@@ -10,7 +10,7 @@ and not in an attempt to load a desktop binary on iOS.
 | Minecraft's AppKit menu calls | Skip only the three desktop-window menu operations on iOS. |
 | Skyblocker reads clock format through the macOS Cocoa bridge | Use the iOS hour cycle supplied by Foundation when available; otherwise use Java's regional hour cycle. No Cocoa bridge is loaded. |
 | SkyBlock API hooks the fallback in Mojang Narrator | Keep the compatible logging call in the iOS stub; do not promise speech support. |
-| MarketGuard uses Xerial SQLite JDBC | Separate native integration. The clock adapter does not fix encounter-history storage. |
+| MarketGuard uses Xerial SQLite JDBC | Source-built iPhoneOS adapter for the verified 3.53.4.0 driver. Requires a native build with normal Apple signing; the clock-only IPA does not include it. |
 
 The JDK 25 agent is activated only by Air's game startup and only changes
 specific class/method signatures. It requires the Skyblocker method to still
@@ -25,3 +25,19 @@ fallbacks, desktop isolation, and behavior when an upstream class stops using
 the Cocoa bridge. With the tagged source, it exercises the actual method
 from Skyblocker 6.12.0-beta.2+26.2. The native preference and full game launch
 still require an on-device smoke test.
+
+
+## SQLite reconstruction and packaging
+
+`tooling/ios-sqlite/build.py` pushes no files or secrets. It builds Xerial's
+pinned JNI and SQLite source on a Mac with the iPhoneOS SDK. Codemagic includes
+the framework only when a valid identity already in the runner keychain is
+selected with `AIR_IOS_SIGN_IDENTITY`. The pipeline verifies the packaged
+nested signature. The finished app still needs normal provisioning/signing;
+this does not enable unsigned code, alternate extensions, or use desktop JNI.
+
+The iOS agent scopes the override to the exact upstream Java loader bytes and
+to that loader's two property-read instructions. A different ABI or explicit
+user-provided SQLite paths are left alone. If a pack shades or modifies these
+bytes, compare the actual provider before adding support. The current native
+framework has not yet been built by an Apple runner or tested on an iPhone.
