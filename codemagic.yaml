@@ -2,7 +2,7 @@
 # Manual builds only. No publishing or App Store credentials.
 workflows:
   air-v12-ios:
-    name: Air v12 SkyBlock compatibility (Apple Silicon)
+    name: Air v12 mobile compatibility (Apple Silicon)
     instance_type: mac_mini_m2
     max_build_duration: 45
     environment:
@@ -49,7 +49,7 @@ workflows:
           test -x "$JAVA_HOME/bin/java"
           recipe_base_path="$JAVA_HOME/bin:${original_path:=${PATH}}"
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Build and verify the desktop menu guard'
+          printf '\n== %s ==\n' 'Build and verify the mobile Java compatibility agent'
           (
           set -euo pipefail
           temp="$(mktemp -d)"
@@ -81,6 +81,7 @@ workflows:
           java -Xverify:all -cp "$temp/test" "$target" 23
           java -Xverify:all "-javaagent:$out=desktop" -cp "$temp/test" "$target" 23
           java -Xverify:all "-javaagent:$out=ios" -cp "$temp/test" "$target" 16
+          bash tooling/v9/java/test-mobile-clock.sh "$out"
           )
           refresh_recipe_environment
           export JAVA_HOME="/Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home"

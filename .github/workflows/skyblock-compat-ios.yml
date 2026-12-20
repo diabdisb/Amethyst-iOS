@@ -2,8 +2,8 @@ name: Air SkyBlock compatibility iOS
 
 on:
   push:
-    branches: [air-v12-narrator-compat]
-    paths: ['.github/workflows/skyblock-compat-ios.yml', 'tooling/narrator/**']
+    branches: [air-v12-narrator-compat, air-v12-mobile-compat]
+    paths: ['.github/workflows/skyblock-compat-ios.yml', 'tooling/narrator/**', 'tooling/DesktopMenuGuard.java', 'tooling/v9/java/**', 'tooling/ios-sqlite/**']
   workflow_dispatch:
 
 permissions:
@@ -88,6 +88,7 @@ jobs:
           java -Xverify:all -cp "$temp/test" "$target" 23
           java -Xverify:all "-javaagent:$out=desktop" -cp "$temp/test" "$target" 23
           java -Xverify:all "-javaagent:$out=ios" -cp "$temp/test" "$target" 16
+          bash tooling/v9/java/test-mobile-clock.sh "$out"
 
       - name: Set up Java 8 build tools
         uses: actions/setup-java@v4

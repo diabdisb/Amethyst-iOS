@@ -24,6 +24,18 @@ before('    PUSH_MARGV_FORMAT(@"-javaagent:%@/patchjna_agent.jar=", librariesPat
         int feature = AirRuntimeFeature(release.fileSystemRepresentation);
         if (feature >= 25) {
             NSString *guard = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"air-desktop-menu-guard.jar"];
+            NSString *hourPattern = [NSDateFormatter dateFormatFromTemplate:@"j" options:0 locale:NSLocale.currentLocale];
+            if (hourPattern.length) {
+                BOOL quoted = NO;
+                int hourCycle = 0;
+                for (NSUInteger i = 0; i < hourPattern.length; ++i) {
+                    unichar c = [hourPattern characterAtIndex:i];
+                    if (c == 39) quoted = !quoted;
+                    else if (!quoted && (c == 'h' || c == 'K')) { hourCycle = 12; break; }
+                    else if (!quoted && (c == 'H' || c == 'k')) { hourCycle = 24; break; }
+                }
+                if (hourCycle) PUSH_MARGV_FORMAT(@"-Dair.ios.hourCycle=%d", hourCycle);
+            }
             PUSH_MARGV_FORMAT(@"-javaagent:%@=ios", guard);
             NSLog(@"[Air iOS] Enabled desktop menu guard for Java %d", feature);
         } else if (minVersion >= 25) {
