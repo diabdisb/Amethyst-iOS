@@ -1,0 +1,83 @@
+--- a/Natives/JavaLauncher.m
++++ b/Natives/JavaLauncher.m
+@@ -477,29 +477,13 @@
+     // Override OpenGL version to 4.1 for Zink
+     setenv("MESA_GL_VERSION_OVERRIDE", "4.1", 1);
+ 
+-    // Suppress [mvk-info] log spam (swapchain creation, etc.)
+-    // 对齐 Ynnyny 仓库：抑制 MoltenVK 日志刷屏，便于诊断启动问题
+-    // 但当帧率解锁开启时，临时启用性能跟踪以诊断 present mode 问题
++    // MoltenVK has no environment override for the swapchain's present mode.
++    // The game requests a mode from the driver; iPhone native Vulkan remains
++    // display-synced on this MoltenVK build.
++    setenv("MVK_CONFIG_LOG_LEVEL", "2", 1);
+     if (getPrefBool(@"video.disable_game_vsync")) {
+-        // 帧率解锁诊断：启用 MoltenVK 性能跟踪，输出帧率和 swapchain 信息
+-        // 有助于确认 Vulkan 模式下 present mode 是否为 IMMEDIATE
+         setenv("MVK_CONFIG_PERFORMANCE_TRACKING", "1", 1);
+-        setenv("MVK_CONFIG_LOG_LEVEL", "2", 1); // 仍然抑制 info 级别，但 performance log 会输出
+-        // 尝试强制 present mode 为 IMMEDIATE（不等 vsync）。
+-        //
+-        // 核实结论（升级到 MoltenVK 1.4.2 时对比二进制确认）：
+-        // MVK_CONFIG_SWAPCHAIN_PRESENT_MODE 这个配置项在 MoltenVK 里并不存在——
+-        // 1.2.9 与 1.4.2 的 MVK_CONFIG_* 列表中都没有它（只有
+-        // MVK_CONFIG_SWAPCHAIN_MAG_FILTER_USE_NEAREST 等少数几项）。
+-        // 因此下面这行 setenv 当前不会生效，保留它只为前向兼容，不要依赖它。
+-        //
+-        // Vulkan 模式的帧率解锁实际由另两层完成（见下方"三层机制"注释）：
+-        //   1. Java 层：enableVsync=false + maxFps=260
+-        //   2. EGL 层：eglSwapInterval(0) → zink 据此选 IMMEDIATE present mode
+-        setenv("MVK_CONFIG_SWAPCHAIN_PRESENT_MODE", "0", 1);
+-        NSLog(@"[JavaLauncher] MoltenVK performance tracking + IMMEDIATE present mode requested for VSync diagnosis");
+-    } else {
+-        setenv("MVK_CONFIG_LOG_LEVEL", "2", 1);
++        NSLog(@"[JavaLauncher] Higher game FPS requested; native Vulkan presentation follows driver capabilities.");
+     }
+ 
+     // Runs JVM in a separate thread
+--- a/Natives/ctxbridges/vk_bridge.m
++++ b/Natives/ctxbridges/vk_bridge.m
+@@ -164,26 +164,10 @@
+ /// 设备是否支持 IMMEDIATE present mode 由 MVKPhysicalDeviceMetalFeatures.presentModeImmediate
+ /// 自动检测（大多数 iOS 设备支持）。
+ static void logVSyncEnvironment() {
+-    const char* pojavDisableVsync = getenv("POJAV_DISABLE_VSYNC");
+-    const char* renderer = getenv("AMETHYST_RENDERER");
+-    const char* mvkPresentMode = getenv("MVK_CONFIG_SWAPCHAIN_PRESENT_MODE");
+-
+-    NSLog(@"[VKBridge] VSync Environment Check:");
+-    NSLog(@"[VKBridge]   AMETHYST_RENDERER=%s", renderer ?: "<unset>");
+-    NSLog(@"[VKBridge]   POJAV_DISABLE_VSYNC=%s", pojavDisableVsync ?: "<unset>");
+-    NSLog(@"[VKBridge]   MVK_CONFIG_SWAPCHAIN_PRESENT_MODE=%s", mvkPresentMode ?: "<unset>");
+-
+-    // 判断 VSync 是否应该被禁用
+-    if (pojavDisableVsync && strcmp(pojavDisableVsync, "1") == 0) {
+-        s_vsyncDisabled = YES;
+-        NSLog(@"[VKBridge]   -> VSync is DISABLED (POJAV_DISABLE_VSYNC=1)");
+-        if (mvkPresentMode && strcmp(mvkPresentMode, "0") == 0) {
+-            NSLog(@"[VKBridge]   -> MoltenVK present mode forced to IMMEDIATE (MVK_CONFIG_SWAPCHAIN_PRESENT_MODE=0)");
+-        }
+-    } else {
+-        s_vsyncDisabled = NO;
+-        NSLog(@"[VKBridge]   -> VSync is ENABLED (POJAV_DISABLE_VSYNC!=1)");
+-    }
++    const char *requested = getenv("POJAV_DISABLE_VSYNC");
++    s_vsyncDisabled = requested && strcmp(requested, "1") == 0;
++    NSLog(@"[VKBridge] VSync-off requested=%d; actual presentation mode is chosen by the game and driver",
++          (int)s_vsyncDisabled);
+ }
+ 
+ static bool vk_init(void) {
+--- a/Natives/resources/en.lproj/Localizable.strings
++++ b/Natives/resources/en.lproj/Localizable.strings
+@@ -354,8 +354,8 @@
+ "preference.title.resolution" = "Resolution (%)";
+ "preference.detail.resolution" = "Allows you to decrease the game resolution.";
+ 
+-"preference.title.disable_game_vsync" = "Unlock framerate (disable VSync)";
+-"preference.detail.disable_game_vsync" = "Minecraft enables VSync by default, which caps FPS at the screen refresh rate (60 or 120). When enabled, the launcher forces VSync off so the game can exceed the refresh rate. Turn off if you prefer VSync or want to reduce heat/battery drain.";
++"preference.title.disable_game_vsync" = "Request higher game FPS";
++"preference.detail.disable_game_vsync" = "Requests VSync off and raises Minecraft’s frame limit on next launch. Native Vulkan on iPhone can still be limited to the display refresh rate. Leave off to reduce heat and battery use.";
+ 
+ "preference.title.performance_hud" = "Show Performance HUD";
+ "preference.detail.performance_hud" = "When available, show the performance monitoring overlay.";
