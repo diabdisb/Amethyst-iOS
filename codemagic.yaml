@@ -1,12 +1,15 @@
 # Build and validate an Air IPA from the reviewed v12 recipe on Codemagic.
 # Manual builds only. No publishing or App Store credentials.
 workflows:
-  air-v12-ios:
-    name: Air v12 iOS (Apple Silicon)
+  air-v12-fast-ios:
+    name: Air v12 fast build (Apple Silicon)
     instance_type: mac_mini_m2
     max_build_duration: 45
     environment:
       xcode: '26.3'
+    cache:
+      cache_paths:
+        - ~/.cache/air-ci/ccache
     scripts:
       - name: Build and verify Air v12
         script: |
@@ -38,6 +41,13 @@ workflows:
             done < "$GITHUB_PATH"
             export PATH
           }
+          phase_start=$SECONDS
+          phase_name=bootstrap
+          phase() {
+            printf '[AirTiming] %s: %ss\n' "$phase_name" "$((SECONDS - phase_start))"
+            phase_name=$1
+            phase_start=$SECONDS
+          }
           python3 tooling/review/test-ipa-layout.py
           git init air-src
           git -C air-src remote add origin https://github.com/herbrine8403/Amethyst-iOS-MyRemastered.git
@@ -49,7 +59,7 @@ workflows:
           test -x "$JAVA_HOME/bin/java"
           recipe_base_path="$JAVA_HOME/bin:${original_path:=${PATH}}"
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Build and verify the desktop menu guard'
+          phase 'Build and verify the desktop menu guard'
           (
           set -euo pipefail
           temp="$(mktemp -d)"
@@ -87,16 +97,16 @@ workflows:
           test -x "$JAVA_HOME/bin/java"
           recipe_base_path="$JAVA_HOME/bin:${original_path:=${PATH}}"
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Prepare macOS toolchain'
+          phase 'Prepare macOS toolchain'
           (
           set -euo pipefail
           uname -m
           xcodebuild -version
           sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
           printf 'SDKPATH=%s\n' "$sdk" >> "$GITHUB_ENV"
-          brew install make
+          command -v gmake >/dev/null || brew install make
           brew_log="$(mktemp)"
-          if ! brew install ldid > "$brew_log" 2>&1; then
+          if ! command -v ldid >/dev/null && ! brew install ldid > "$brew_log" 2>&1; then
             cat "$brew_log"
             # The Intel image can fail to link the global openssl command even
             # after both the library and ldid installed in their own prefixes.
@@ -108,8 +118,8 @@ workflows:
             cat "$brew_log"
           fi
           rm -f "$brew_log"
-          make_bin="$(brew --prefix make)/bin"
-          ldid_bin="$(brew --prefix ldid)/bin"
+          make_bin="$(dirname "$(command -v gmake || printf '%s/bin/gmake' "$(brew --prefix make)")")"
+          ldid_bin="$(dirname "$(command -v ldid || printf '%s/bin/ldid' "$(brew --prefix ldid)")")"
           test -x "$make_bin/gmake"
           test -x "$ldid_bin/ldid"
           "$make_bin/gmake" --version
@@ -122,14 +132,14 @@ workflows:
           printf '%s\n%s\n' "$make_bin" "$ldid_bin" >> "$GITHUB_PATH"
           )
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Verify the 26.4 shader compatibility inputs'
+          phase 'Verify the 26.4 shader compatibility inputs'
           (
           cd 'air-src'
           test "$(git rev-parse HEAD)" = "$AIR_SOURCE"
           python3 scripts/verify_264_spv_shim.py
           )
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Apply and test the mobile changes'
+          phase 'Apply and test the mobile changes'
           (
           cd 'air-src'
           set -euo pipefail
@@ -151,14 +161,14 @@ workflows:
           done
           )
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Build signed JNA 5.13 for iOS'
+          phase 'Build signed JNA 5.13 for iOS'
           (
           set -euo pipefail
           bash -n tooling/build-ios-jna.sh
           bash tooling/build-ios-jna.sh "$PWD/air-src/Natives/resources/Frameworks/libairjnidispatch513.dylib" "$PWD/air-src/Natives/resources/ThirdPartyNotices"
           )
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Apply and test Modrinth and launcher cleanup'
+          phase 'Apply and test Modrinth and launcher cleanup'
           (
           cd 'air-src'
           set -euo pipefail
@@ -184,7 +194,7 @@ workflows:
           "$temp/runtime-choice"
           )
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Apply and test Air v9 startup fixes'
+          phase 'Apply and test Air v9 startup fixes'
           (
           cd 'air-src'
           set -euo pipefail
@@ -219,7 +229,7 @@ workflows:
           python3 ../tooling/v9/jna/test_game_launch.py . "$testdir/jna-5.13.0.jar"
           )
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Apply and test the source-review fixes'
+          phase 'Apply and test the source-review fixes'
           (
           cd 'air-src'
           set -euo pipefail
@@ -229,7 +239,7 @@ workflows:
           bash ../tooling/review/test-source-review.sh
           )
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Stage verified MoltenVK 1.4.2 for iOS'
+          phase 'Stage verified MoltenVK 1.4.2 for iOS'
           (
           set -euo pipefail
           temp="$(mktemp -d)"
@@ -259,7 +269,7 @@ workflows:
           test "$(git hash-object "$notice")" = d645695673349e3947e8e5ae42332d0ac3164cd7
           )
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Compile a new IPA from source'
+          phase 'Compile a new IPA from source'
           (
           cd 'air-src'
           set -euo pipefail
@@ -282,10 +292,28 @@ workflows:
           install += f'\t/usr/bin/install -m 755 "{vk_src}" "{vk_dst}"\n\t/usr/bin/codesign --verify --strict "{vk_dst}"\n'
           path.write_text(source.replace(anchor, install + anchor))
           PY
+          python3 ../tooling/build/test-fast-package.py Makefile
+          python3 ../tooling/build/fast-package.py Makefile
+          # Build tools may be supplied by the runner. A cache is never required
+          # for correctness; compilation and signing still run on cache misses.
+          if command -v ccache >/dev/null || brew install ccache; then
+            if cache_bin="$(command -v ccache)" && [ -x "$cache_bin" ]; then
+              export CCACHE_DIR="$HOME/.cache/air-ci/ccache"
+              export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=300M
+              export CMAKE_C_COMPILER_LAUNCHER="$cache_bin"
+              export CMAKE_CXX_COMPILER_LAUNCHER="$cache_bin"
+              export CMAKE_OBJC_COMPILER_LAUNCHER="$cache_bin"
+              export CMAKE_OBJCXX_COMPILER_LAUNCHER="$cache_bin"
+              ccache --zero-stats || true
+            fi
+          fi
+          package_start=$SECONDS
           gmake -j"$(sysctl -n hw.ncpu)" package PLATFORM=2 PACKAGE_RUNTIME_ZIP=0
+          printf '[AirTiming] make package: %ss\n' "$((SECONDS - package_start))"
+          if [ -n "${CCACHE_DIR:-}" ]; then ccache --show-stats || true; fi
           )
           refresh_recipe_environment
-          printf '\n== %s ==\n' 'Verify package and record provenance'
+          phase 'Verify package and record provenance'
           (
           set -euo pipefail
           mkdir -p output
@@ -371,6 +399,7 @@ workflows:
                   str(path): hashlib.sha256(path.read_bytes()).hexdigest()
                   for path in sorted([Path(".github/workflows/minecraft-26.4-ios.yml"),
                                       Path("tooling/build-ios-jna.sh"), Path("tooling/DesktopMenuGuard.java"),
+                                      Path("codemagic.yaml"), *Path("tooling/build").glob("*.py"),
                                       Path("mobile-controls/mobile-v1.patch"),
                                       *Path("maintenance").glob("*.patch"), *Path("tooling/v8").glob("*"),
                                       *Path("tooling/v9").rglob("*"), *Path("tooling/review").rglob("*")])
@@ -383,6 +412,7 @@ workflows:
           python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v12-nightly.ipa
           )
           refresh_recipe_environment
+          phase "Wrap and verify Files ZIP"
           python3 - <<'PY'
           import hashlib
           import json
@@ -402,6 +432,7 @@ workflows:
               assert digest.hexdigest() == expected
           print("Files ZIP verified against IPA SHA-256:", expected)
           PY
+          phase done
 
     artifacts:
       - output/Air-v12-for-Files.zip
