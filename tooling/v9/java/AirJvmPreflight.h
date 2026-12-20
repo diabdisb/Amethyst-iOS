@@ -30,6 +30,32 @@ static inline int AirRuntimeFeature(const char *release) {
     return major;
 }
 
+// Match a stable patch version, with the -internal suffix used by port
+// builds. Do not carry the workaround forward to a different patch.
+static inline int AirRuntimeNeedsBoundThreads(const char *release) {
+    FILE *f = release ? fopen(release, "r") : NULL;
+    if (!f) return 0;
+    int affected = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "JAVA_VERSION=", 13) != 0) continue;
+        line[strcspn(line, "\r\n")] = '\0';
+        affected = !strcmp(line, "JAVA_VERSION=\"25.0.4\"") ||
+            !strcmp(line, "JAVA_VERSION=\"25.0.4-internal\"");
+        break;
+    }
+    fclose(f);
+    return affected;
+}
+
+static inline int AirHasExplicitVMContinuations(int argc, const char *const *argv) {
+    for (int i = 1; i < argc; i++) {
+        if (argv[i] && (!strcmp(argv[i], "-XX:+VMContinuations") ||
+                        !strcmp(argv[i], "-XX:-VMContinuations"))) return 1;
+    }
+    return 0;
+}
+
 // Validate the actual argv form after chdir, exactly where JLI resolves a
 // relative agent path. Ignore agent options (which may contain secrets).
 static inline int AirMissingAgent(const char *arg, char *path, size_t capacity) {

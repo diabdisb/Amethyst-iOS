@@ -20,6 +20,8 @@ python3 "$tooling/followups/test-sdl-vulkan-native-geometry.py" .
 python3 "$tooling/followups/test_vulkan_firstframe.py" .
 
 python3 "$tooling/input/test_session_resume.py" .
+cc -std=c99 -Wall -Wextra -Werror "$tooling/followups/test-frame-pacing.c" -o "$temp/frame-pacing"
+"$temp/frame-pacing"
 python3 scripts/mobile_controls/test_shift_click.py .
 python3 scripts/mobile_controls/test_air_touch_cancel.py Natives/SurfaceViewController.m
 python3 tests/test_air_profile_graphics.py .

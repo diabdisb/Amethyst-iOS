@@ -1,0 +1,80 @@
+--- a/Natives/ctxbridges/gl_bridge.m
++++ b/Natives/ctxbridges/gl_bridge.m
+@@ -123,6 +123,60 @@
+     return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+ }
+ 
++// Render-thread-only frame pacing trace. These are EGL call boundaries, not
++// CAMetalDrawable presentation timestamps or GPU execution timings.
++typedef struct {
++    uint64_t windowStart, previousEnd, worstGap, worstOutside, worstBridge, worstEGL;
++    uint32_t bins[6], samples;
++} AmeFramePacing;
++static _Thread_local AmeFramePacing amePace;
++static _Thread_local int amePaceEnabled; // 0 = unread; 1 = disabled; 2 = enabled
++static _Atomic bool amePaceLogPending;
++
++static bool ame_pace_enabled(void) {
++    if (!amePaceEnabled)
++        amePaceEnabled = getPrefBool(@"general.debug_logging") ? 2 : 1;
++    return amePaceEnabled == 2;
++}
++
++static bool ame_pace_record(AmeFramePacing *p, uint64_t entry, uint64_t eglStart,
++                            uint64_t end, bool ok) {
++    uint64_t previous = p->previousEnd;
++    p->previousEnd = ok ? end : 0;
++    if (!ok || !previous || entry < previous || eglStart < entry || end < eglStart)
++        return false;
++    uint64_t gap = end - previous;
++    if (!p->windowStart) p->windowStart = previous;
++    // 120/60/30 Hz pacing bands with modest clock/scheduler tolerance.
++    unsigned bin = gap <= 10000 ? 0 : gap <= 18000 ? 1 : gap <= 34000 ? 2 :
++                   gap <= 50000 ? 3 : gap <= 100000 ? 4 : 5;
++    p->bins[bin]++;
++    p->samples++;
++    if (gap > p->worstGap) {
++        p->worstGap = gap;
++        p->worstOutside = entry - previous; // game, rendering translation, pacing, scheduling
++        p->worstBridge = eglStart - entry;  // launcher geometry/forensics work
++        p->worstEGL = end - eglStart;        // EGL call, may include waits; not GPU time
++    }
++    return end - p->windowStart >= 5000000;
++}
++
++static void ame_pace_trace(uint64_t entry, uint64_t eglStart, uint64_t end, bool ok) {
++    if (!ame_pace_enabled() || !ame_pace_record(&amePace, entry, eglStart, end, ok))
++        return;
++
++    AmeFramePacing sample = amePace;
++    amePace = (AmeFramePacing){.windowStart = end, .previousEnd = end};
++    if (atomic_exchange_explicit(&amePaceLogPending, true, memory_order_relaxed)) return;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        NSLog(@"[FramePace] EGL return cadence n=%u gapMs bins(<=10,<=18,<=34,<=50,<=100,>100)=%u/%u/%u/%u/%u/%u worstMs=%.2f outsideSwap=%.2f bridgePrep=%.2f eglCall=%.2f (same frame; not displayed timing)",
++              sample.samples, sample.bins[0], sample.bins[1], sample.bins[2],
++              sample.bins[3], sample.bins[4], sample.bins[5], sample.worstGap / 1000.0,
++              sample.worstOutside / 1000.0, sample.worstBridge / 1000.0, sample.worstEGL / 1000.0);
++        atomic_store_explicit(&amePaceLogPending, false, memory_order_relaxed);
++    });
++}
++
+ // Task 77：读取并重置帧相位窗口统计（SurfaceViewController 5 秒心跳调用）。
+ // 值一律折算为毫秒（向下取整）；count==0 时对应 avg/max 报 0。
+ void ame_egl_swap_phase_stats(uint32_t *presentAvgMs, uint32_t *presentMaxMs,
+@@ -2004,6 +2058,7 @@
+     EGLBoolean swapResult = handle.eglSwapBuffers(g_EglDisplay, currentBundle->gl.surface);
+     uint64_t ame77_t_present1 = ame77_now_us();
+     ame77_record_present((uint32_t)(ame77_t_present1 - ame77_t_present0), ame77_t_present1);
++    ame_pace_trace(ame77_t_entry, ame77_t_present0, ame77_t_present1, swapResult != EGL_FALSE);
+     if (!swapResult) {
+         unsigned long fails = atomic_fetch_add(&g_eglSwapFail, 1) + 1;
+         unsigned int eglErr = (unsigned int)(uintptr_t)handle.eglGetError();
+@@ -2044,6 +2099,8 @@
+ }
+ 
+ void gl_terminate() {
++    amePace = (AmeFramePacing){0};
++    amePaceEnabled = 0;
+     // Task 50：GL 不再拥有呈现层（下次 updateSavedResolution 回到 2x 默认）。
+     atomic_store(&g_ame50_gl_owns_layer, 0);
+     handle.eglMakeCurrent(g_EglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

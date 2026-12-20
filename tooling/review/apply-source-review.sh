@@ -15,7 +15,8 @@ for patch in \
     followups/launcher-wallpaper-idle.patch followups/migration-verifier.patch \
     followups/sdl-vulkan-presentation.patch followups/sdl-vulkan-resolution-coalesce.patch \
     followups/sdl-vulkan-native-geometry.patch followups/vulkan-firstframe-evidence.patch \
-    followups/sdl-vulkan-logical-geometry.patch followups/vulkan-vsync-wording.patch; do
+    followups/sdl-vulkan-logical-geometry.patch followups/vulkan-vsync-wording.patch \
+    followups/resume-order.patch followups/frame-pacing.patch; do
     git apply --check "$tooling/$patch"
     git apply "$tooling/$patch"
 done

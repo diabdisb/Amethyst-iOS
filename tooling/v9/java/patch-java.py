@@ -51,6 +51,23 @@ before('    PUSH_MARGV_FORMAT(@"-javaagent:%@/patchjna_agent.jar=", librariesPat
     }''')
 before('    init_loadCustomJvmFlags(&margc, (const char **)margv);', '    int firstManualJvmArg = margc + 1;')
 before('    NSLog(@"[Init] Found JLI lib");', '    int lastManualJvmArg = margc;')
+before('    NSString *mcVersionId = nil;', '''    // Compatibility only, not a HotSpot fix: keep the virtual-thread API
+    // but avoid stack freeze/preemption on the affected bundled iOS build.
+#if TARGET_OS_IOS
+    if (!launchJar) {
+        NSString *bundled = [NSBundle.mainBundle.bundlePath
+            stringByAppendingPathComponent:@"java_runtimes/java-25-openjdk"];
+        NSString *release = [javaHome stringByAppendingPathComponent:@"release"];
+        if ([javaHome.stringByResolvingSymlinksInPath
+                isEqualToString:bundled.stringByResolvingSymlinksInPath] &&
+                AirRuntimeNeedsBoundThreads(release.fileSystemRepresentation) &&
+                !AirHasExplicitVMContinuations(margc + 1, margv)) {
+            // Upstream has already added -XX:+UnlockExperimentalVMOptions.
+            PUSH_MARGV_LITERAL("-XX:-VMContinuations");
+            NSLog(@"[Air iOS] Bundled Java 25.0.4: using bound virtual threads");
+        }
+    }
+#endif''')
 before('    ame99_installAppKitMenuStubs();','''    // Validate before gJvmUsedInProcess is set, without editing Preferences.
     for (int i = 1; i <= lastManualJvmArg; ++i) {
         char pathBuf[PATH_MAX];

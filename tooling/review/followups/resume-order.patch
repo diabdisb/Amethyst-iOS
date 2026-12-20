@@ -1,0 +1,66 @@
+--- a/Natives/SceneDelegate.m
++++ b/Natives/SceneDelegate.m
+@@ -18,6 +18,7 @@
+ @interface SceneDelegate ()
+ @property(nonatomic) BOOL airHeldSwap;
+ @property(nonatomic, weak) UIView *airInactiveSurface;
++@property(nonatomic, weak) UIScene *airInactiveScene;
+ @end
+ 
+ @implementation SceneDelegate
+@@ -298,9 +299,10 @@
+ }
+ 
+ - (void)sceneDidDisconnect:(UIScene *)scene {
+-    if (self.airHeldSwap) {
++    if (self.airHeldSwap && self.airInactiveScene == scene) {
+         self.airHeldSwap = NO;
+         self.airInactiveSurface = nil;
++        self.airInactiveScene = nil;
+         AirGameSceneSetInactive(false); // tearing down must not strand a worker
+     }
+     [[NSNotificationCenter defaultCenter] removeObserver:self name:@"UIThemeChanged" object:nil];
+@@ -321,6 +323,7 @@
+     UIView *game = [SurfaceViewController surface];
+     if (self.airHeldSwap || !game || AirControlOwnerScene(game) != scene) return;
+     self.airInactiveSurface = game;
++    self.airInactiveScene = scene;
+     self.airHeldSwap = YES;
+     AirGameSceneSetInactive(true);
+     [[SurfaceViewController currentInstance] airResetInactiveInput];
+@@ -329,18 +332,27 @@
+ }
+ 
+ - (void)sceneDidBecomeActive:(UIScene *)scene {
+-    if (!self.airHeldSwap) return; // cold launch, unrelated scene or duplicate
++    if (!self.airHeldSwap || self.airInactiveScene != scene) return;
+     UIView *game = [SurfaceViewController surface];
+     BOOL same = game && game == self.airInactiveSurface && AirControlOwnerScene(game) == scene;
+     self.airHeldSwap = NO;
+     self.airInactiveSurface = nil;
+-    AirGameSceneSetInactive(false); // release even on teardown/replaced surface
+-    if (!same) return;
+-    BOOL sdl = AirBridgeSceneFocus(true);
+-    // The pinned SDL enforcement can HIDE its metal child. Apply it only when
+-    // the bridge positively owns the host EGL layer; Vulkan owns its own target.
+-    BOOL hostGL = ame_gl_surface_owns_layer() && !pojavIsActualVulkanPath();
+-    BOOL repaired = sdl && hostGL && Amethyst_EnforceSDL3Presentation();
++    self.airInactiveScene = nil;
++
++    BOOL sdl = NO, hostGL = NO, repaired = NO;
++    @try {
++        if (same) {
++            sdl = AirBridgeSceneFocus(true);
++            // Only the known EGL host owns this repair. Vulkan keeps its own Metal view.
++            hostGL = ame_gl_surface_owns_layer() && !pojavIsActualVulkanPath();
++            repaired = sdl && hostGL && Amethyst_EnforceSDL3Presentation();
++        }
++    } @finally {
++        // The next bridged frame must not beat the focus/geometry repair. If UIKit
++        // reentered a resign callback during the repair, its new hold still owns the gate.
++        if (!self.airHeldSwap) AirGameSceneSetInactive(false);
++    }
++    if (!same) return; // release even if this game's surface was replaced
+     unsigned long ok = 0, fail = 0;
+     ame_egl_swap_stats(&ok, &fail);
+     NSLog(@"[AirResume] active sdl=%d hostEGL=%d viewChanged=%d EGLok=%lu EGLfail=%lu",

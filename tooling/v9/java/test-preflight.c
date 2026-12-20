@@ -13,6 +13,22 @@ int main(void) {
     assert(release("JAVA_VERSION_DATE=\"2026\"\nJAVA_VERSION=\"25\"\n") == 25);
     assert(release("JAVA_VERSION=\"26-ea+14\"\n") == 26);
     assert(!release("JAVA_VERSION=\"25oops\"\n"));
+    assert(!AirRuntimeNeedsBoundThreads(NULL));
+    assert(!AirRuntimeNeedsBoundThreads("missing-release"));
+    release("JAVA_VERSION=\"25.0.4\"\n");
+    assert(AirRuntimeNeedsBoundThreads("release"));
+    release("JAVA_VERSION=\"25.0.4-internal\"\r\n");
+    assert(AirRuntimeNeedsBoundThreads("release"));
+    release("JAVA_VERSION=\"25.0.40\"\n");
+    assert(!AirRuntimeNeedsBoundThreads("release"));
+    release("JAVA_VERSION=\"25.0.5\"\n");
+    assert(!AirRuntimeNeedsBoundThreads("release"));
+    const char *args[] = {"java", "-Dexample=-XX:+VMContinuations",
+        "-XX:+VMContinuations", "-XX:-VMContinuations"};
+    assert(!AirHasExplicitVMContinuations(2, args));
+    assert(AirHasExplicitVMContinuations(3, args));
+    const char *minus[] = {"java", "-XX:-VMContinuations"};
+    assert(AirHasExplicitVMContinuations(2, minus));
     char path[PATH_MAX];
     assert(!AirMissingAgent("-Dfoo=1",path,sizeof path));
     assert(!AirMissingAgent("-javaagent:release=keep=a",path,sizeof path));

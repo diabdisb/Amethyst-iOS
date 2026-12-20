@@ -2,13 +2,13 @@
 # Manual builds only. No publishing or App Store credentials.
 workflows:
   air-v12-ios:
-    name: Air v12 mobile compatibility (Apple Silicon)
+    name: Air v13 stability candidate (Apple Silicon)
     instance_type: mac_mini_m2
     max_build_duration: 45
     environment:
       xcode: '26.3'
     scripts:
-      - name: Build and verify Air v12
+      - name: Build and verify Air v13 stability candidate
         script: |
           #!/bin/bash
           set -euo pipefail
@@ -270,10 +270,12 @@ workflows:
           refresh_recipe_environment
           printf '\n== %s ==\n' 'Compile a new IPA from source'
           (
+          signing=(--external-signing)
           if [[ -n "${AIR_IOS_SIGN_IDENTITY:-}" ]]; then
-            JAVA_HOME="$AIR_TEST_JAVA_HOME" python3 tooling/ios-sqlite/build.py "$state/sqlite-adapter" \
-              --cache "$state/sqlite-source" --sign-identity "$AIR_IOS_SIGN_IDENTITY"
+            signing=(--sign-identity "$AIR_IOS_SIGN_IDENTITY")
           fi
+          JAVA_HOME="$AIR_TEST_JAVA_HOME" python3 tooling/ios-sqlite/build.py "$state/sqlite-adapter" \
+            --cache "$state/sqlite-source" "${signing[@]}"
           cd 'air-src'
           set -euo pipefail
           export SLIMMED=0
@@ -294,13 +296,19 @@ workflows:
           vk_dst = '$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/Frameworks/libMoltenVK.dylib'
           install += f'\t/usr/bin/install -m 755 "{vk_src}" "{vk_dst}"\n\t/usr/bin/codesign --verify --strict "{vk_dst}"\n'
           import os
-          if os.getenv('AIR_IOS_SIGN_IDENTITY'):
-              staging = Path(os.environ['GITHUB_ENV']).parent / 'sqlite-adapter'
-              target = '$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app'
-              framework = 'AirSQLiteJDBC.framework'
-              install += f'\t/bin/cp -R "{staging}/{framework}" "{target}/Frameworks/"\n'
-              install += f'\t/bin/cp -R "{staging}/SQLiteNotices" "{target}/ThirdPartyNotices/"\n'
-              install += f'\t/usr/bin/codesign --verify --strict "{target}/Frameworks/{framework}"\n'
+          staging = Path(os.environ['GITHUB_ENV']).parent / 'sqlite-adapter'
+          target = '$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app'
+          framework = 'AirSQLiteJDBC.framework'
+          install += f'\t/bin/cp -R "{staging}/{framework}" "{target}/Frameworks/"\n'
+          install += f'\t/bin/cp -R "{staging}/SQLiteNotices" "{target}/ThirdPartyNotices/"\n'
+          install += f'\t/usr/bin/codesign --verify --strict "{target}/Frameworks/{framework}"\n'
+          lwjgl_tool = Path.cwd().parent / 'tooling/stability/lwjgl/PatchMappedBuffer.java'
+          modern_lwjgl = '$(OUTPUTDIR)/Payload/AngelAuraAmethyst.app/libs/lwjgl-341/lwjgl.jar'
+          jdk25 = Path(os.environ['AIR_TEST_JAVA_HOME']) / 'bin' / 'java'
+          smoke = lwjgl_tool.with_name('test-mapped-buffer.sh')
+          jdk_home = jdk25.parent.parent
+          install += f'\tJAVA_HOME="{jdk_home}" CC=/usr/bin/clang /bin/bash "{smoke}" "{modern_lwjgl}"\n'
+          install += f'\t"{jdk25}" "{lwjgl_tool}" "{modern_lwjgl}"\n'
           path.write_text(source.replace(anchor, install + anchor))
           PY
           gmake -j"$(sysctl -n hw.ncpu)" package PLATFORM=2 PACKAGE_RUNTIME_ZIP=0
@@ -317,7 +325,7 @@ workflows:
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-v12-nightly.ipa")
+          artifact = Path("output/Air-v13-stability-candidate.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
               validate_layout = runpy.run_path("tooling/review/check-ipa-layout.py")["validate_ipa_layout"]
@@ -343,21 +351,25 @@ workflows:
                       raise SystemExit(f"Missing packaged Java {major} runtime")
               sqlite_prefix = app_dir + "/Frameworks/AirSQLiteJDBC.framework/"
               sqlite_binary = sqlite_prefix + "AirSQLiteJDBC"
-              if os.getenv("AIR_IOS_SIGN_IDENTITY"):
-                  if sqlite_binary not in ipa.namelist():
-                      raise SystemExit("Requested native SQLite adapter is missing")
-                  stage = Path(os.environ["GITHUB_ENV"]).parent / "sqlite-adapter" / "AirSQLiteJDBC.framework"
-                  with tempfile.TemporaryDirectory() as folder:
-                      extracted = Path(folder) / "AirSQLiteJDBC.framework"
-                      for name in (n for n in ipa.namelist() if n.startswith(sqlite_prefix) and not n.endswith("/")):
-                          rel = name.removeprefix(sqlite_prefix)
-                          target = extracted / rel
-                          target.parent.mkdir(parents=True, exist_ok=True)
-                          target.write_bytes(ipa.read(name))
-                          target.chmod((stage / rel).stat().st_mode & 0o777)
-                      subprocess.run(["codesign", "--verify", "--strict", str(extracted)], check=True)
-              elif sqlite_binary in ipa.namelist():
-                  raise SystemExit("Unexpected SQLite adapter: no Apple signing identity was configured")
+              if sqlite_binary not in ipa.namelist():
+                  raise SystemExit("Requested native SQLite adapter is missing")
+              stage = Path(os.environ["GITHUB_ENV"]).parent / "sqlite-adapter" / "AirSQLiteJDBC.framework"
+              with tempfile.TemporaryDirectory() as folder:
+                  extracted = Path(folder) / "AirSQLiteJDBC.framework"
+                  for name in (n for n in ipa.namelist() if n.startswith(sqlite_prefix) and not n.endswith("/")):
+                      rel = name.removeprefix(sqlite_prefix)
+                      target = extracted / rel
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      target.write_bytes(ipa.read(name))
+                      target.chmod((stage / rel).stat().st_mode & 0o777)
+                  subprocess.run(["codesign", "--verify", "--strict", str(extracted)], check=True)
+              with zipfile.ZipFile(io.BytesIO(ipa.read(app_dir + "/libs/lwjgl-341/lwjgl.jar"))) as lwjgl:
+                  memory_hash = hashlib.sha256(lwjgl.read("org/lwjgl/system/MemoryUtil.class")).hexdigest()
+                  api_hash = hashlib.sha256(lwjgl.read("org/lwjgl/system/APIUtil.class")).hexdigest()
+                  if memory_hash != "ce18238bbc16d498119a98c2ad690cfbbb6477704ca37b52772e912a54543cc7":
+                      raise SystemExit("Wrong LWJGL 3.4.1 MemoryUtil in package")
+                  if api_hash == "2fb67bbd9e59784e62c00d109e8ff8737c889a7a705f04c613beb3e2f5088f67":
+                      raise SystemExit("Unrepaired LWJGL APIUtil in package")
               jna_path = app_dir + "/Frameworks/libairjnidispatch513.dylib"
               guard = "air-desktop-menu-guard.jar"
               if ipa.read(app_dir + "/" + guard) != Path("air-src/Natives/resources", guard).read_bytes():
@@ -397,6 +409,9 @@ workflows:
               "air_source_commit": os.environ["AIR_SOURCE"],
               "recipe_commit": os.environ["GITHUB_SHA"],
               "jna_native_abi": "6.1.6",
+              "sqlite_native_abi": "Xerial 3.53.4.0, arm64 iPhoneOS",
+              "lwjgl_341_apiutil_sha256": api_hash,
+              "installation": "Standard device provisioning and signing required",
               "moltenvk_release": "v1.4.2",
               "jna_upstream_commit": "4962fd7758493b7395e86578705d8a32f6238872",
               "build_host_pool": os.environ["HOST_POOL"],
@@ -411,14 +426,14 @@ workflows:
                                       Path("tooling/build-ios-jna.sh"), Path("tooling/DesktopMenuGuard.java"),
                                       Path("mobile-controls/mobile-v1.patch"),
                                       *Path("maintenance").glob("*.patch"), *Path("tooling/v8").glob("*"),
-                                      *Path("tooling/v9").rglob("*"), *Path("tooling/review").rglob("*"), *Path("tooling/narrator").rglob("*"), *Path("tooling/ios-sqlite").rglob("*")])
+                                      *Path("tooling/v9").rglob("*"), *Path("tooling/review").rglob("*"), *Path("tooling/narrator").rglob("*"), *Path("tooling/ios-sqlite").rglob("*"), *Path("tooling/stability").rglob("*")])
                   if path.is_file() and "__pycache__" not in path.parts
               },
               "run_id": os.environ["GITHUB_RUN_ID"], "sha256": digest,
               "verified": "built and inspected; no iPhone gameplay test"
           }, indent=2) + "\n")
           PY
-          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v12-nightly.ipa
+          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v13-stability-candidate.ipa
           )
           refresh_recipe_environment
           python3 - <<'PY'
@@ -427,13 +442,13 @@ workflows:
           from pathlib import Path
           import zipfile
           root = Path("output")
-          ipa = root / "Air-v12-nightly.ipa"
+          ipa = root / "Air-v13-stability-candidate.ipa"
           provenance = root / "build-provenance.json"
           expected = json.loads(provenance.read_text())["sha256"]
-          with zipfile.ZipFile(root / "Air-v12-SkyBlock-for-Files.zip", "w", zipfile.ZIP_STORED) as wrapper:
+          with zipfile.ZipFile(root / "Air-v13-stability-candidate-for-Files.zip", "w", zipfile.ZIP_STORED) as wrapper:
               for path in (ipa, provenance):
                   wrapper.write(path, path.name)
-          with zipfile.ZipFile(root / "Air-v12-SkyBlock-for-Files.zip") as wrapper, wrapper.open(ipa.name) as f:
+          with zipfile.ZipFile(root / "Air-v13-stability-candidate-for-Files.zip") as wrapper, wrapper.open(ipa.name) as f:
               digest = hashlib.sha256()
               for chunk in iter(lambda: f.read(1024 * 1024), b""):
                   digest.update(chunk)
@@ -442,4 +457,4 @@ workflows:
           PY
 
     artifacts:
-      - output/Air-v12-SkyBlock-for-Files.zip
+      - output/Air-v13-stability-candidate-for-Files.zip

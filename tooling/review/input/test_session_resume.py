@@ -17,7 +17,8 @@ def ob(name):
         "[SurfaceViewController surface]","surface").replace("game.window.windowScene","game->scene").replace(
         "AirControlOwnerScene(game)","(controlScene ? controlScene : game->scene)").replace(
         "[[SurfaceViewController currentInstance] airResetInactiveInput]","resetController()").replace(
-        "self.", "owner.").replace("[self airSuspendGameInScene:scene]","airSuspendGameInScene(scene)").replace(
+        "self.", "owner.").replace("owner.airInactiveScene = nil", "owner.airInactiveScene = 0").replace(
+        "@try {", "{").replace("} @finally {", "} {").replace("[self airSuspendGameInScene:scene]","airSuspendGameInScene(scene)").replace(
         '[[NSNotificationCenter defaultCenter] removeObserver:self name:@"UIThemeChanged" object:nil];',"(void)scene;")
 # Verify both real launch-path dispatches rather than claiming the wrapper catches raw Vulkan.
 for src,name,order in [(sdl,"ame_SDL_GL_SwapWindow",["AirGameMaySwap()","ame_shaderCapEnsureSetup()","pojavSwapBuffers()"]),
@@ -46,7 +47,7 @@ typedef struct {int scene;} UIView;
 static UIView original={1}, replacement={1}, *surface=&original;
 static int controlScene, controllerResets;
 static void resetController(void) { ++controllerResets; }
-static struct {BOOL airHeldSwap; UIView* airInactiveSurface;} owner;
+static struct {BOOL airHeldSwap; UIView* airInactiveSurface; int airInactiveScene;} owner;
 static AirSceneGate airGameGate=AIR_SCENE_GATE_INIT;
 static pthread_t mainID;
 static bool pthread_main_np(void){return pthread_equal(pthread_self(),mainID);}
@@ -59,7 +60,14 @@ static void CallbackBridge_pauseGameIfNeed(void){if(isGrabbing) ++legacyEsc;}
 static void CallbackBridge_nativeSendScreenSize(int w,int h){if(w<=0||h<=0) abort();++resize;}
 static bool ame_gl_surface_owns_layer(void){return hostGL;}
 static bool pojavIsActualVulkanPath(void){return nativeVK;}
-static bool Amethyst_EnforceSDL3Presentation(void){++repairs;return true;}
+static void sceneWillResignActive(int scene);
+static bool reenterResign;
+static bool Amethyst_EnforceSDL3Presentation(void){
+    if (!atomic_load(&airGameGate.inactive)) abort(); // don't publish render wake before repair
+    ++repairs;
+    if (reenterResign) { reenterResign = false; sceneWillResignActive(1); }
+    return true;
+}
 static void ame_egl_swap_stats(unsigned long *a,unsigned long *b){*a=14;*b=1;}
 static uint64_t realFlags(void *w){return (UINT64_C(1)<<47)|0x244u;}
 static uint64_t (*ame_real_GetWindowFlags)(void*)=realFlags;
@@ -68,6 +76,7 @@ static bool sink(void *p){
     uint32_t type,id; memcpy(&type,raw,4); memcpy(&id,raw+16,4);
     if(id!=9) abort();
     for(unsigned i=4;i<128;i++) if((i<16||i>=20) && raw[i])abort();
+    if(!atomic_load(&airGameGate.inactive)) abort(); // queued before render wakes, on both edges
     if(type==0x20e) focusGain++; else if(type==0x20f) focusLost++; else abort();
     return true;
 }
@@ -98,6 +107,8 @@ int main(void){
  pthread_t a,b;pthread_create(&a,NULL,swapThread,NULL);pthread_create(&b,NULL,swapThread,NULL);
  while(atomic_load(&started)<2)tick();
  sceneWillEnterForeground(1);tick(); CHECK(atomic_load(&done)==0);
+ sceneDidBecomeActive(2);sceneDidDisconnect(2);tick();
+ CHECK(AirGameSceneInactive() && atomic_load(&done)==0 && focusGain==0);
  sceneDidBecomeActive(1);pthread_join(a,NULL);pthread_join(b,NULL);
  CHECK(done==2 && !AirGameSceneInactive() && focusGain==1 && repairs==1 && !resize);
  CHECK(ame_SDL_GetWindowFlags(&w)==((UINT64_C(1)<<47)|0x200u));
@@ -126,6 +137,11 @@ int main(void){
   sceneWillResignActive(1);CHECK(AirGameSceneInactive() && controllerResets==before+1);
   sceneDidBecomeActive(1);CHECK(!AirGameSceneInactive());
  }
+ surface=&original; original.scene=1; controlScene=0; hostGL=true; nativeVK=false;
+ g_sdlWindow=&w; airSceneWindowID=9;
+ sceneWillResignActive(1); reenterResign=true; sceneDidBecomeActive(1);
+ CHECK(AirGameSceneInactive() && owner.airHeldSwap);
+ sceneDidBecomeActive(1); CHECK(!AirGameSceneInactive() && !owner.airHeldSwap);
  printf("%u scene, focus and render-gate checks passed\n",checks);
  return 0;
 }

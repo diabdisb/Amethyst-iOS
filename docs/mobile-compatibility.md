@@ -30,10 +30,10 @@ still require an on-device smoke test.
 ## SQLite reconstruction and packaging
 
 `tooling/ios-sqlite/build.py` pushes no files or secrets. It builds Xerial's
-pinned JNI and SQLite source on a Mac with the iPhoneOS SDK. Codemagic includes
-the framework only when a valid identity already in the runner keychain is
-selected with `AIR_IOS_SIGN_IDENTITY`. The pipeline verifies the packaged
-nested signature. The finished app still needs normal provisioning/signing;
+pinned JNI and SQLite source on a Mac with the iPhoneOS SDK. Codemagic builds and includes
+the framework with an existing identity from `AIR_IOS_SIGN_IDENTITY` or seals
+the export ad hoc for a separate normal signing step. The pipeline verifies
+the packaged framework. The finished app still needs normal provisioning/signing;
 this does not enable unsigned code, alternate extensions, or use desktop JNI.
 
 The iOS agent scopes the override to the exact upstream Java loader bytes and

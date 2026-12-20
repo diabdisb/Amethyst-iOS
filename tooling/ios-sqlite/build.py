@@ -77,14 +77,19 @@ def main():
     p.add_argument("--host-smoke", action="store_true", help="Build a Linux host adapter; never package it as iOS")
     p.add_argument("--jni-headers", type=pathlib.Path)
     p.add_argument("--min-ios", default="14.0")
-    p.add_argument("--sign-identity", help="Real iOS development/distribution identity; not ad-hoc")
+    signing = p.add_mutually_exclusive_group()
+    signing.add_argument("--sign-identity", help="Apple development/distribution identity in the build keychain")
+    signing.add_argument("--external-signing", action="store_true",
+                         help="Seal staging framework ad hoc; installation still requires normal Apple signing")
     a = p.parse_args()
     if a.host_smoke:
         if sys.platform != "linux": p.error("--host-smoke requires Linux")
     elif sys.platform != "darwin":
         p.error("iPhoneOS framework requires macOS + Xcode; no cross-SDK substitute")
-    if not a.host_smoke and (not a.sign_identity or a.sign_identity == "-"):
-        p.error("--sign-identity must be a real Apple development/distribution identity")
+    if not a.host_smoke and not a.external_signing and (not a.sign_identity or a.sign_identity == "-"):
+        p.error("Select a real signing identity or explicitly prepare for external signing")
+    if a.host_smoke and (a.external_signing or a.sign_identity):
+        p.error("Do not sign a Linux host smoke test")
     a.output = a.output.resolve()
     a.cache = a.cache.resolve()
     a.cache.mkdir(parents=True, exist_ok=True)
@@ -171,7 +176,7 @@ def main():
             for name in ("_JNI_OnLoad", "_JNI_OnUnload", "_Java_org_sqlite_core_NativeDB__1open_1utf8"):
                 if not any(line.endswith(" " + name) for line in exports.splitlines()):
                     raise RuntimeError("Missing expected exports: " + name)
-            run("codesign", "--force", "--sign", a.sign_identity, framework)
+            run("codesign", "--force", "--sign", "-" if a.external_signing else a.sign_identity, framework)
             run("codesign", "--verify", "--strict", framework)
         shutil.copytree(stage, a.output)
     print(a.output)
