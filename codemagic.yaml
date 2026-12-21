@@ -348,8 +348,8 @@ workflows:
 
               # Check the class inside this IPA, not just the earlier source smoke test.
               with tempfile.TemporaryDirectory() as temp:
-                  jar = Path(temp, "launcher.jar")
-                  jar.write_bytes(ipa.read(app_dir + "/libs/launcher.jar"))
+                  jar = Path(temp, "mojang-stubs.jar")
+                  jar.write_bytes(ipa.read(app_dir + "/libs/mojang-stubs.jar"))
                   javap = Path(os.environ["AIR_TEST_JAVA_HOME"]) / "bin" / "javap"
                   code = subprocess.check_output([
                       str(javap), "-p", "-c", "-classpath", str(jar), "com.mojang.text2speech.Narrator"
@@ -357,7 +357,7 @@ workflows:
                   body = code.split(" getNarrator();", 1)
                   if len(body) != 2 or "InterfaceMethod org/slf4j/Logger.error:(Ljava/lang/String;Ljava/lang/Throwable;)V" not in body[1].split(" setJNAPath(", 1)[0]:
                       raise SystemExit("Packaged iOS Narrator lacks the SkyBlock API logging hook")
-                  print("Verified SkyBlock API Narrator hook in packaged launcher.jar")
+                  print("Verified SkyBlock API Narrator hook in packaged mojang-stubs.jar")
               for major in (8, 17, 21, 25):
                   runtime = f"{app_dir}/java_runtimes/java-{major}-openjdk"
                   if not ipa.read(runtime + "/release") or not ipa.getinfo(runtime + "/lib/server/libjvm.dylib").file_size:
