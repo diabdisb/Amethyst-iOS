@@ -13,7 +13,7 @@ workflows:
           #!/bin/bash
           set -euo pipefail
           cd "${CM_BUILD_DIR:?}"
-          test "$(git rev-parse HEAD:.github/workflows/minecraft-26.4-ios.yml)" = 358b2454866db22c88317c4e53c554baa932b976
+          test "$(git rev-parse HEAD:.github/workflows/minecraft-26.4-ios.yml)" = b77599092a01020de4c073c2be212018b8f27e80
           test "$(git rev-parse HEAD:tooling/v9/pack-launch.patch)" = be1941a8966925063da160d2c5542318ae47a20b
           export GIT_LFS_SKIP_SMUDGE=1 BUILD_MOBILEGL=0 HOST_POOL=codemagic-m2
           export AIR_SOURCE=76baae8bb3bd2bef1cd8a92428bfadd0ecfd0fca

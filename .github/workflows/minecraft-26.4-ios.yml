@@ -1,16 +1,16 @@
-name: Air v10 nightly iOS validation
+name: Air updater iOS validation
 
 on:
   push:
-    branches: [air-v10-nightly]
-    paths: ['.github/workflows/minecraft-26.4-ios.yml', 'tooling/review/**', 'tooling/v9/**']
+    branches: [air-v13-stability]
+    paths: ['.github/workflows/minecraft-26.4-ios.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: air-v10-nightly-ios
+  group: air-updater-ios
   cancel-in-progress: false
 
 jobs:
