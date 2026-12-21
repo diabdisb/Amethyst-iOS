@@ -40,7 +40,7 @@ new file mode 100644
 index 00000000..ac573a90
 --- /dev/null
 +++ b/Natives/AirModUpdatePlan.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,95 @@
 +// Pure Modrinth selection for the explicitly selected row. No filename or version guesses.
 +#pragma once
 +#import <Foundation/Foundation.h>
@@ -104,19 +104,24 @@ index 00000000..ac573a90
 +    NSDictionary *target = nil;
 +    NSDate *latest = date;
 +    BOOL tie = NO;
-+    for (id obj in all) {
-+        NSDictionary *v = airDict(obj);
-+        if (![v[@"project_id"] isEqual:current[@"project_id"]] ||
-+            ![v[@"version_type"] isEqual:@"release"] ||
-+            ![airList(v[@"game_versions"]) containsObject:mc] ||
-+            ![airList(v[@"loaders"]) containsObject:loader] || !airId(v[@"id"]) ||
-+            [v[@"id"] isEqual:current[@"id"]]) continue;
-+        NSDate *d = airReleaseDate(v[@"date_published"]);
-+        if (!d || [d compare:date] != NSOrderedDescending) continue;
-+        if ([d compare:latest] == NSOrderedDescending) { latest = d; target = v; tie = NO; }
-+        else if ([d isEqual:latest] && ![v[@"id"] isEqual:target[@"id"]]) tie = YES;
++    // Prefer a newer stable release. If none exists, show a matching beta
++    // for explicit confirmation. Never treat alpha or unknown as an update.
++    for (NSString *channel in @[@"release", @"beta"]) {
++        for (id obj in all) {
++            NSDictionary *v = airDict(obj);
++            if (![v[@"project_id"] isEqual:current[@"project_id"]] ||
++                ![v[@"version_type"] isEqual:channel] ||
++                ![airList(v[@"game_versions"]) containsObject:mc] ||
++                ![airList(v[@"loaders"]) containsObject:loader] || !airId(v[@"id"]) ||
++                [v[@"id"] isEqual:current[@"id"]]) continue;
++            NSDate *d = airReleaseDate(v[@"date_published"]);
++            if (!d || [d compare:date] != NSOrderedDescending) continue;
++            if ([d compare:latest] == NSOrderedDescending) { latest = d; target = v; tie = NO; }
++            else if ([d isEqual:latest] && ![v[@"id"] isEqual:target[@"id"]]) tie = YES;
++        }
++        if (target) break;
 +    }
-+    if (!target) { *why = @"No newer stable release for this pack’s exact Minecraft version and loader."; return nil; }
++    if (!target) { *why = @"No newer stable or beta version for this pack’s exact Minecraft version and loader."; return nil; }
 +    if (tie) { *why = @"Multiple releases match equally. No file was changed."; return nil; }
 +    NSArray *a = airList(current[@"dependencies"]), *b = airList(target[@"dependencies"]);
 +    if (!airSameDependencies(a,b)) {
@@ -234,7 +239,7 @@ index 9ecdaeb9..18799277 100644
      [self setupNavigationButtons];
      [self setupChipsRow];
      [self setupTableViewExtras];
-@@ -566,6 +572,176 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+@@ -566,6 +572,178 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
      }
  }
  
@@ -348,7 +353,9 @@ index 9ecdaeb9..18799277 100644
 +                [NSString stringWithFormat:@"Restore the previous contents of %@ in %@? No other JAR will change.",leaf,pack[@"name"]] :
 +                [NSString stringWithFormat:@"%@ • %@ / %@\n%@\n%@ → %@\nOnly this JAR changes. The pack may require its pinned version. Undo is available here.",
 +                 pack[@"name"],pack[@"mc"],pack[@"loader"],leaf,current[@"version_number"],target[@"version_number"]];
-+            NSString *verb = restore ? @"Restore" : @"Update";
++            BOOL beta = !restore && [target[@"version_type"] isEqual:@"beta"];
++            if (beta) msg = [msg stringByAppendingString:@"\n\nThis is a beta. No newer stable release matches this instance."];
++            NSString *verb = restore ? @"Restore" : (beta ? @"Install beta" : @"Update");
 +            UIAlertController *sheet=[UIAlertController alertControllerWithTitle:verb message:msg preferredStyle:UIAlertControllerStyleAlert];
 +            [sheet addAction:[UIAlertAction actionWithTitle:localize(@"resman.common.cancel",nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){
 +                [self exitUpdateBusy]; self.tableView.userInteractionEnabled=YES;
@@ -411,7 +418,7 @@ index 9ecdaeb9..18799277 100644
  - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
      // 选择模式下禁用滑动删除，避免误操作
      if (self.selectModeEnabled) return nil;
-@@ -754,7 +930,7 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+@@ -754,7 +932,7 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
  
  - (void)importModTapped {
      NSError *dirError = nil;
@@ -420,7 +427,7 @@ index 9ecdaeb9..18799277 100644
      if (!modsDir) {
          [self showDialogWithTitle:localize(@"resman.common.cannot_import", nil) message:dirError.localizedDescription ?: localize(@"resman.mods.dir_not_found", nil)];
          return;
-@@ -772,7 +948,7 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+@@ -772,7 +950,7 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
      if (urls.count == 0) return;
  
      NSError *dirError = nil;
@@ -429,7 +436,7 @@ index 9ecdaeb9..18799277 100644
      if (!modsDir) {
          [self showDialogWithTitle:localize(@"resman.common.import_failed", nil) message:dirError.localizedDescription ?: localize(@"resman.mods.dir_not_found", nil)];
          return;
-@@ -878,13 +1054,20 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
+@@ -878,13 +1056,20 @@ static NSString *ModsManagerSHA1ForFile(NSString *path) {
  /// 4) 可更新 > 0 → 确认弹窗；否则提示"所有 Mod 均为最新版本"
  - (void)checkForUpdates {
      if (self.isUpdateBusy) return; // 防重复触发
@@ -456,7 +463,7 @@ new file mode 100644
 index 00000000..61775831
 --- /dev/null
 +++ b/tests/air_one_mod_plan.m
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,58 @@
 +// macOS: clang -fobjc-arc -framework Foundation -I Natives tests/air_one_mod_plan.m -o <temp>/check
 +#import "AirModUpdatePlan.h"
 +#include <assert.h>
@@ -482,9 +489,24 @@ index 00000000..61775831
 +    for (NSDictionary *bad in @[@{@"id":@"old"},@{@"project_id":@"B"},@{@"dependencies":@[]},
 +            @{@"dependencies":NSNull.null},@{@"files":@[file(n),file(n)]},
 +            @{@"date_published":@"unrecognised"},@{@"date_published":@"2025-01-01T12:00:00Z"},
-+            @{@"version_type":@"beta"},@{@"files":@[@{@"filename":@"looks-right.jar"}]}]) {
++            @{@"version_type":@"alpha"},@{@"version_type":@"unknown"},@{@"files":@[@{@"filename":@"looks-right.jar"}]}]) {
 +        NSMutableDictionary *m=[v mutableCopy];[m addEntriesFromDictionary:bad];
 +        assert(!airModCandidate(old,@[m],h,@"26.4.1",@"fabric",&why));
++    }
++    NSMutableDictionary *beta=[v mutableCopy]; beta[@"id"]=@"betaId";
++    beta[@"date_published"]=@"2026-03-01T10:00:00Z"; beta[@"version_type"]=@"beta";
++    assert(airModCandidate(old,@[beta],h,@"26.4.1",@"fabric",&why)==beta);
++    assert(airModCandidate(old,(@[beta,v]),h,@"26.4.1",@"fabric",&why)==v);
++    assert(!airModCandidate(old,@[beta],h,@"26.4.1",@"quilt",&why));
++    for (NSString *slug in @[@"moreculling",@"odin"]) {
++        NSString *path=[NSString stringWithFormat:@"tests/air_one_mod_%@.json",slug];
++        NSData *data=[NSData dataWithContentsOfFile:path];
++        NSArray *versions=data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
++        assert(versions.count>=2);
++        NSDictionary *installed=versions.lastObject, *latest=versions.firstObject;
++        NSString *sha=airJarFile(installed)[@"hashes"][@"sha1"];
++        assert(airModCandidate(installed,versions,sha,@"26.2",@"fabric",&why)==latest);
++        assert(!airModCandidate(latest,versions,airJarFile(latest)[@"hashes"][@"sha1"],@"26.2",@"fabric",&why));
 +    }
 +    NSMutableDictionary *tie=[v mutableCopy];tie[@"id"]=@"other";
 +    assert(!airModCandidate(old,(@[v,tie]),h,@"26.4.1",@"fabric",&why));
@@ -785,3 +807,22 @@ index 00000000..c5be802f
 +    puts("PASS: real per-row update + undo; disabled JAR, stale input, conflict, symlink, traversal, missing stage, separate pack");
 +    close(a); close(b);
 +}
+diff --git a/tests/air_one_mod_moreculling.json b/tests/air_one_mod_moreculling.json
+new file mode 100644
+--- /dev/null
++++ b/tests/air_one_mod_moreculling.json
+@@ -0,0 +1,5 @@
++[
++{"id":"raGdCS1A","project_id":"51shyZVL","date_published":"2026-11-29T08:50:25.849198Z","version_type":"beta","version_number":"1.8.4","dependencies":[{"version_id":null,"project_id":"9s6osm5g","file_name":null,"dependency_type":"required"}],"game_versions":["26.2"],"loaders":["fabric","quilt"],"files":[{"id":"xrQz2kJo","hashes":{"sha512":"a49690837d76a8e5ce715e72f011f6428503553a151cd5faa951ec3563bba5fad21b445c134e7cf965b12707ca936439c8f76011764c67bdbc4c09c66e6c06d1","sha1":"9627df4b290a29aba43b10c4e93b8d27d8c17c7f"},"url":"https://cdn.modrinth.com/data/51shyZVL/versions/raGdCS1A/moreculling-fabric-26.2-1.8.4.jar","filename":"moreculling-fabric-26.2-1.8.4.jar","primary":true,"size":365373,"file_type":null}]},
++{"id":"9YFOUmqW","project_id":"51shyZVL","date_published":"2026-11-26T09:44:29.271427Z","version_type":"beta","version_number":"1.8.3","dependencies":[{"version_id":null,"project_id":"9s6osm5g","file_name":null,"dependency_type":"required"}],"game_versions":["26.2"],"loaders":["fabric","quilt"],"files":[{"id":"MFzV2Qle","hashes":{"sha512":"b9787333f62a347c8d6a08230d434e0eae5130ac83449914e6ed799c642b88f1b352d765aa61772a4151159a7aa38221e5f12aa6d98a7bfbd5e20dda0899b0e8","sha1":"1dec0132542a84313de4db0aa65fb645bf6a87dd"},"url":"https://cdn.modrinth.com/data/51shyZVL/versions/9YFOUmqW/moreculling-fabric-26.2-1.8.3.jar","filename":"moreculling-fabric-26.2-1.8.3.jar","primary":true,"size":365374,"file_type":null}]},
++{"id":"Qc7V2eKG","project_id":"51shyZVL","date_published":"2026-11-08T16:12:49.450766Z","version_type":"release","version_number":"1.8.2","dependencies":[{"version_id":null,"project_id":"9s6osm5g","file_name":null,"dependency_type":"required"}],"game_versions":["26.2"],"loaders":["fabric","quilt"],"files":[{"id":"97jlmHEJ","hashes":{"sha512":"7447bc7f269fdfee917ad99fa93d81db86f9b3379c7098e1172fda8a443e09aa4cfd68074a33f57cf40ea7d44135e74882b6b1a1ec9c8a9cd3e0e8d4ca64ca56","sha1":"0c84eb55036d82e34b329658c481fd8b84c6f0e1"},"url":"https://cdn.modrinth.com/data/51shyZVL/versions/Qc7V2eKG/moreculling-fabric-26.2-1.8.2.jar","filename":"moreculling-fabric-26.2-1.8.2.jar","primary":true,"size":364112,"file_type":null}]}
++]
+diff --git a/tests/air_one_mod_odin.json b/tests/air_one_mod_odin.json
+new file mode 100644
+--- /dev/null
++++ b/tests/air_one_mod_odin.json
+@@ -0,0 +1,4 @@
++[
++{"id":"9bsBi70Z","project_id":"jJJLywXp","date_published":"2026-10-06T14:04:43.885436Z","version_type":"beta","version_number":"0.3.6","dependencies":[{"version_id":null,"project_id":"Ha28R6CL","file_name":null,"dependency_type":"required"},{"version_id":null,"project_id":"P7dR8mSH","file_name":null,"dependency_type":"required"}],"game_versions":["26.2"],"loaders":["fabric"],"files":[{"id":"4bWOmpvE","hashes":{"sha1":"7ded80df38adda28e326b9e25e4b447b35f87c7a","sha512":"63b5e42a061d0bdedea1d0383fc30623b92d2381673ec62ea72a4c58d5e8f5bc89e8ae23339793114ebbac95cd6315597abec314e9e31454f74555953a6dde8a"},"url":"https://cdn.modrinth.com/data/jJJLywXp/versions/9bsBi70Z/Odin-0.3.6.jar","filename":"Odin-0.3.6.jar","primary":true,"size":6662789,"file_type":null}]},
++{"id":"CrejUfoI","project_id":"jJJLywXp","date_published":"2026-09-15T17:11:19.545971Z","version_type":"beta","version_number":"0.3.4","dependencies":[{"version_id":null,"project_id":"Ha28R6CL","file_name":null,"dependency_type":"required"},{"version_id":null,"project_id":"P7dR8mSH","file_name":null,"dependency_type":"required"}],"game_versions":["26.2"],"loaders":["fabric"],"files":[{"id":"vTcUQxNo","hashes":{"sha1":"db3be88170079076c1f4e18bd09e371ffc621c12","sha512":"aa097d2ab6c64c6b16b14f52c66347108f46a26590bcea05c7b4244a245322bb442afed06e42ca0f0958b2218939c5c3a20aa2ac368b0ee690384eca3497b264"},"url":"https://cdn.modrinth.com/data/jJJLywXp/versions/CrejUfoI/Odin-0.3.4.jar","filename":"Odin-0.3.4.jar","primary":true,"size":3817838,"file_type":null}]}
++]
