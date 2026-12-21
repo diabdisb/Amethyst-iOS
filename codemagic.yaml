@@ -2,13 +2,13 @@
 # Manual builds only. No publishing or App Store credentials.
 workflows:
   air-v12-ios:
-    name: Air v13 stability candidate (Apple Silicon)
+    name: Air v13 touch + Narrator (Apple Silicon)
     instance_type: mac_mini_m2
     max_build_duration: 45
     environment:
       xcode: '26.3'
     scripts:
-      - name: Build and verify Air v13 stability candidate
+      - name: Build and verify Air v13 touch + Narrator
         script: |
           #!/bin/bash
           set -euo pipefail
@@ -325,7 +325,7 @@ workflows:
           paths = list(Path("air-src/artifacts").glob("*-ios.ipa"))
           if len(paths) != 1:
               raise SystemExit(f"Expected one sideload IPA, found {paths}")
-          artifact = Path("output/Air-v13-stability-candidate.ipa")
+          artifact = Path("output/Air-v13-touch-narrator.ipa")
           shutil.copyfile(paths[0], artifact)
           with zipfile.ZipFile(artifact) as ipa:
               validate_layout = runpy.run_path("tooling/review/check-ipa-layout.py")["validate_ipa_layout"]
@@ -345,6 +345,19 @@ workflows:
               with zipfile.ZipFile(io.BytesIO(ipa.read(app_dir + "/libs/launcher.jar"))) as launcher:
                   if not launcher.read("net/kdt/pojavlaunch/AirSignedJna.class"):
                       raise SystemExit("Packaged launcher lacks the verified JNA selector")
+
+              # Check the class inside this IPA, not just the earlier source smoke test.
+              with tempfile.TemporaryDirectory() as temp:
+                  jar = Path(temp, "launcher.jar")
+                  jar.write_bytes(ipa.read(app_dir + "/libs/launcher.jar"))
+                  javap = Path(os.environ["AIR_TEST_JAVA_HOME"]) / "bin" / "javap"
+                  code = subprocess.check_output([
+                      str(javap), "-p", "-c", "-classpath", str(jar), "com.mojang.text2speech.Narrator"
+                  ], text=True)
+                  body = code.split(" getNarrator();", 1)
+                  if len(body) != 2 or "InterfaceMethod org/slf4j/Logger.error:(Ljava/lang/String;Ljava/lang/Throwable;)V" not in body[1].split(" setJNAPath(", 1)[0]:
+                      raise SystemExit("Packaged iOS Narrator lacks the SkyBlock API logging hook")
+                  print("Verified SkyBlock API Narrator hook in packaged launcher.jar")
               for major in (8, 17, 21, 25):
                   runtime = f"{app_dir}/java_runtimes/java-{major}-openjdk"
                   if not ipa.read(runtime + "/release") or not ipa.getinfo(runtime + "/lib/server/libjvm.dylib").file_size:
@@ -433,7 +446,7 @@ workflows:
               "verified": "built and inspected; no iPhone gameplay test"
           }, indent=2) + "\n")
           PY
-          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v13-stability-candidate.ipa
+          python3 air-src/scripts/mobile_controls/verify_no_ai.py air-src output/Air-v13-touch-narrator.ipa
           )
           refresh_recipe_environment
           python3 - <<'PY'
@@ -442,13 +455,13 @@ workflows:
           from pathlib import Path
           import zipfile
           root = Path("output")
-          ipa = root / "Air-v13-stability-candidate.ipa"
+          ipa = root / "Air-v13-touch-narrator.ipa"
           provenance = root / "build-provenance.json"
           expected = json.loads(provenance.read_text())["sha256"]
-          with zipfile.ZipFile(root / "Air-v13-stability-candidate-for-Files.zip", "w", zipfile.ZIP_STORED) as wrapper:
+          with zipfile.ZipFile(root / "Air-v13-touch-narrator-for-Files.zip", "w", zipfile.ZIP_STORED) as wrapper:
               for path in (ipa, provenance):
                   wrapper.write(path, path.name)
-          with zipfile.ZipFile(root / "Air-v13-stability-candidate-for-Files.zip") as wrapper, wrapper.open(ipa.name) as f:
+          with zipfile.ZipFile(root / "Air-v13-touch-narrator-for-Files.zip") as wrapper, wrapper.open(ipa.name) as f:
               digest = hashlib.sha256()
               for chunk in iter(lambda: f.read(1024 * 1024), b""):
                   digest.update(chunk)
@@ -457,4 +470,4 @@ workflows:
           PY
 
     artifacts:
-      - output/Air-v13-stability-candidate-for-Files.zip
+      - output/Air-v13-touch-narrator-for-Files.zip
