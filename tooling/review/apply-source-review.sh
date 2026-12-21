@@ -16,7 +16,7 @@ for patch in \
     followups/sdl-vulkan-presentation.patch followups/sdl-vulkan-resolution-coalesce.patch \
     followups/sdl-vulkan-native-geometry.patch followups/vulkan-firstframe-evidence.patch \
     followups/sdl-vulkan-logical-geometry.patch followups/vulkan-vsync-wording.patch \
-    followups/resume-order.patch followups/frame-pacing.patch; do
+    followups/resume-order.patch followups/frame-pacing.patch input/world-touch.patch; do
     git apply --check "$tooling/$patch"
     git apply "$tooling/$patch"
 done

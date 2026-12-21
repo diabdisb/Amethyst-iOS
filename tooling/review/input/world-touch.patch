@@ -1,0 +1,417 @@
+diff --git a/Natives/SurfaceViewController.m b/Natives/SurfaceViewController.m
+index 04dd534..ff88e29 100644
+--- a/Natives/SurfaceViewController.m
++++ b/Natives/SurfaceViewController.m
+@@ -41,6 +41,7 @@ extern void *CallbackBridge_sdlWindowPtr(void);
+ #import "MultiplayerManager.h"
+ 
+ #include "glfw_keycodes.h"
++#include "input/AirWorldTap.h"
+ #include "utils.h"
+ 
+ #include <dlfcn.h>
+@@ -256,6 +257,19 @@ static GameSurfaceView* pojavWindow;
+ @property(nonatomic) CGPoint tapClickDownPoint;
+ @property(nonatomic) CFTimeInterval tapClickDownTime;
+ @property(nonatomic) BOOL tapClickDownValid;
++@property(nonatomic, weak) UITouch *airTapTouch;
++@property(nonatomic) BOOL airTapStartedGrabbed;
++@property(nonatomic) int airTapStartSlot;
++@property(nonatomic) BOOL airTapConflicted;
++@property(nonatomic) int airNativeLongPressAction;
++- (void)airReleaseNativeLongPress;
++@property(nonatomic) BOOL airTapOwnsGesture;
++@property(nonatomic) double airTapPeakDistanceSquared;
++@property(nonatomic) double airTapMaxMove;
++@property(nonatomic, strong) UIView *airTapRing;
++@property(nonatomic) NSUInteger airTapRingGeneration;
++- (BOOL)airTouchControllerOwnsWorld;
++- (int)airHotbarSlotAtPoint:(CGPoint)point;
+ 
+ // ★ [TAP-UNIVERSAL] 单键通用：轻触按键模式解析（auto/left/right，兼容旧 tap_click_button_right）。
+ - (NSString *)tapClickEffectiveMode;
+@@ -865,9 +879,23 @@ static UIView *findSDL_uikitview(UIView *root);
+ // touchesBegan 会提前 return）都会被调用、且能拿到按下点的时机。
+ - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+     if (gestureRecognizer == self.tapGesture) {
++        UITouch *previous = self.airTapTouch;
++        if (previous && previous != touch &&
++            previous.phase != UITouchPhaseEnded && previous.phase != UITouchPhaseCancelled) {
++            self.airTapConflicted = YES;
++            return NO;
++        }
++        self.airTapTouch = touch;
+         self.tapClickDownPoint = [touch locationInView:self.rootView];
+         self.tapClickDownTime = CACurrentMediaTime();
+         self.tapClickDownValid = YES;
++        self.airTapStartedGrabbed = (isGrabbing == JNI_TRUE);
++        self.airTapStartSlot = [self airHotbarSlotAtPoint:self.tapClickDownPoint];
++        self.airTapOwnsGesture = self.airTapStartedGrabbed && self.airTapStartSlot == -1 &&
++            getPrefBool(@"control.tap_click_enable");
++        self.airTapConflicted = NO;
++        self.airTapPeakDistanceSquared = 0.0;
++        self.airTapMaxMove = AirTapPositiveOr(getPrefFloat(@"control.tap_click_move"), 10.0);
+     }
+     return YES;
+ }
+@@ -1532,6 +1560,9 @@ static UIView *findSDL_uikitview(UIView *root);
+ }
+ 
+ - (void)updateGrabState {
++    self.airTapConflicted = YES;
++    self.airTapRing.alpha = 0.0;
++    [self airReleaseNativeLongPress];
+     if (isGrabbing == JNI_TRUE) {
+         CGFloat screenScale = self.surfaceView.layer.contentsScale;
+         CallbackBridge_nativeSendCursorPos(ACTION_DOWN, lastVirtualMousePoint.x * screenScale, lastVirtualMousePoint.y * screenScale);
+@@ -2531,68 +2562,91 @@ static btRawAXFunc btRawAXGet(void) {
+     input.scroll.yAxis.valueChangedHandler = nil;
+ }
+ 
+-// ★ [TAP-CLICK] 轻触即左键：判定本次轻触是否满足“位移 < 阈值 且 时长 < 阈值”，
+-// 满足则合成“一次完整的左键单击”(press + 33ms 后 release，位置取按下点)。
+-// 返回 YES 表示已按新逻辑处理，调用方不再走旧的“点按”分支。
+-- (BOOL)handleTapClickIfQualified:(UITapGestureRecognizer *)sender {
+-    if (!getPrefBool(@"control.tap_click_enable")) return NO;   // 开关（默认开）
+-    if (!self.enableMouseGestures) return NO;                   // 与鼠标手势开关保持一致
+-    if (!self.tapClickDownValid) return NO;                     // 没记录到按下点（兜底）
+-
+-    CGPoint upPoint = [sender locationInView:self.rootView];
+-    CGFloat dx = upPoint.x - self.tapClickDownPoint.x;
+-    CGFloat dy = upPoint.y - self.tapClickDownPoint.y;
+-    CGFloat moved = sqrt(dx * dx + dy * dy);                    // 抬起点与按下点的位移(pt)
+-
+-    CGFloat maxMove = getPrefFloat(@"control.tap_click_move");        // 位移阈值(pt)
+-    if (maxMove <= 0.0) maxMove = 10.0;                               // 兜底默认 10pt
+-    CGFloat maxDuration = getPrefFloat(@"control.tap_click_duration") / 1000.0; // 时长阈值(ms→s)
+-    if (maxDuration <= 0.0) maxDuration = 0.3;                        // 兜底默认 300ms
+-
+-    CFTimeInterval elapsed = CACurrentMediaTime() - self.tapClickDownTime;
+-    self.tapClickDownValid = NO;    // 每次触摸只判定一次，避免重复合成
+-
+-    if (moved > maxMove || elapsed > maxDuration) return NO;    // 超阈值 → 交给旧逻辑(拖动/长按)
+-    if (currentHotbarSlot != -1) return NO;                     // 落在快捷栏 → 交给旧逻辑选槽
+-
+-    // ★ [TAP-UNIVERSAL] 单键通用：轻触发哪个键由模式决定。
+-    //   auto (默认) ⇒ 发"合成 marker 键" TAP_UNIVERSAL_MARKER_GLFW，由游戏侧 agent 按准星
+-    //                 目标路由(实体/打空→左键；方块可交互→右键打开；手持可放置→右键放置；
+-    //                 普通方块空手→左键挖掘)。启动器看不到世界，所以判定必须在游戏侧。
+-    //   left        ⇒ 直接发左键(等价旧默认行为)。
+-    //   right       ⇒ 直接发右键(等价旧 tap_click_button_right=开)。
+-    // ★ [TAP-SCOPE] 作用域门控：合成 marker(单键通用)【只在游戏世界里】有效。
+-    //   判据用本文件既有的 “在世界里” 信号 isGrabbing —— MC 只在与世界交互、且
+-    //   没有任何 GUI 界面(screen)打开时才抓取鼠标：主菜单/选项/暂停菜单/资源加载
+-    //   等一切“有界面”场景 isGrabbing == JNI_FALSE。同款判据见
+-    //   moveViewPanGesture(gestureRecognizerShouldBegin: 条件4)、surfaceOnHover、
+-    //   callback_SurfaceViewController_touchHotbar(首行 isGrabbing 检查)。
+-    //   为什么必须门控：marker 是给游戏侧 agent 按 hitResult 路由用的【合成键】(199)，
+-    //   而主菜单里 hitResult 为空、点击由 Gui screen 消费 ⇒ 菜单里发 marker 等于
+-    //   空操作，用户看到的就是“轻触没反应、只有长按(真左键)有反应”。
+-    //   修法：世界里(被抓取)保持 marker 交 agent 路由；世界外(菜单/选项/暂停菜单)
+-    //   一律直接发真左键 —— 即改动前 surfaceOnClick 旧分支在菜单里的行为
+-    //   (isGrabbing ? RIGHT : LEFT)。
+-    NSString *mode = [self tapClickEffectiveMode];
+-    BOOL inGameWorld = (isGrabbing == JNI_TRUE);   // ★ [TAP-SCOPE]
+-    int button;
+-    if ([mode isEqualToString:@"left"]) {
+-        button = GLFW_MOUSE_BUTTON_LEFT;
+-    } else if ([mode isEqualToString:@"right"]) {
+-        button = GLFW_MOUSE_BUTTON_RIGHT;
+-    } else if (inGameWorld) {
+-        // ★ [TAP-SCOPE] auto + 世界里：合成 marker，交游戏侧按 hitResult 路由
+-        button = TAP_UNIVERSAL_MARKER_GLFW;
++- (BOOL)airTouchControllerOwnsWorld {
++    NSInteger mode = [getPrefObject(@"control.mod_touch_mode") integerValue];
++    return AirTapUsesExternalTouch(isGrabbing == JNI_TRUE,
++        getPrefBool(@"control.mod_touch_enable"), mode);
++}
++
++- (int)airHotbarSlotAtPoint:(CGPoint)point {
++    if (!self.enableHotbarGestures || isGrabbing != JNI_TRUE) return -1;
++    const CGFloat scale = UIScreen.mainScreen.scale;
++    return callback_SurfaceViewController_touchHotbar(point.x * scale, point.y * scale);
++}
++
++- (void)airShowTapRing {
++    if (!self.surfaceView.window || !self.touchView.window ||
++        CGRectIsEmpty(self.surfaceView.bounds)) return;
++    if (!self.airTapRing) {
++        UIView *ring = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 27, 27)];
++        ring.userInteractionEnabled = NO;
++        ring.isAccessibilityElement = NO;
++        ring.layer.cornerRadius = 13.5;
++        ring.layer.borderWidth = 1.5;
++        ring.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.82].CGColor;
++        self.airTapRing = ring;
++    }
++    UIView *ring = self.airTapRing;
++    if (ring.superview != self.touchView) [self.touchView addSubview:ring];
++    [self.touchView bringSubviewToFront:ring];
++    CGRect scene = self.surfaceView.bounds;
++    ring.center = [self.surfaceView convertPoint:CGPointMake(CGRectGetMidX(scene), CGRectGetMidY(scene))
++                                          toView:self.touchView];
++    const NSUInteger generation = ++self.airTapRingGeneration;
++    [ring.layer removeAllAnimations];
++    ring.alpha = 1.0;
++    if (UIAccessibilityIsReduceMotionEnabled()) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
++            if (generation == self.airTapRingGeneration) ring.alpha = 0.0;
++        });
+     } else {
+-        // ★ [TAP-SCOPE] auto + 世界外(主菜单/选项/暂停菜单)：直接真左键
+-        button = GLFW_MOUSE_BUTTON_LEFT;
++        [UIView animateWithDuration:0.14 delay:0
++                            options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
++                         animations:^{ ring.alpha = 0.0; }
++                         completion:nil];
+     }
+-    // 光标先落到“按下点”(符合直觉)，再发一次完整的 press + release。
+-    [self sendTouchPoint:self.tapClickDownPoint withEvent:ACTION_DOWN];
++}
++
++- (BOOL)handleTapClickIfQualified:(UITapGestureRecognizer *)sender {
++    const BOOL grabbed = (isGrabbing == JNI_TRUE);
++    if (self.airInputDetached || AirGameSceneInactive() || !self.viewIfLoaded.window ||
++        [self airTouchControllerOwnsWorld]) return YES;
++    if (self.tapClickDownValid && grabbed != self.airTapStartedGrabbed) return YES;
++    if (!getPrefBool(@"control.tap_click_enable")) return NO;
++    CGPoint up = [sender locationInView:self.rootView];
++    // The hotbar owns its touch. Do not retarget the quick tap to the world
++    // based on the previous touch's global currentHotbarSlot.
++    const int upSlot = [self airHotbarSlotAtPoint:up];
++    const double distance = AirTapDistanceSquared(up.x - self.tapClickDownPoint.x,
++                                                   up.y - self.tapClickDownPoint.y);
++    const double duration = AirTapPositiveOr(getPrefFloat(@"control.tap_click_duration"), 300.0) / 1000.0;
++    const BOOL qualified = AirTapQualifies(self.tapClickDownValid && !self.airTapConflicted,
++        fmax(distance, self.airTapPeakDistanceSquared), self.airTapMaxMove,
++        CACurrentMediaTime() - self.tapClickDownTime, duration);
++    self.tapClickDownValid = NO;
++    if (grabbed && (self.airTapStartSlot != -1 || upSlot != -1)) {
++        if (qualified && !self.slideableHotbar && upSlot != -1 && upSlot == self.airTapStartSlot) {
++            CallbackBridge_nativeSendKey(upSlot, 0, 1, 0);
++            CallbackBridge_nativeSendKey(upSlot, 0, 0, 0);
++        }
++        return YES;
++    }
++    if (!qualified) return grabbed || self.airTapOwnsGesture;
++    if (!self.enableMouseGestures) return YES;
++
++    NSString *mode = [self tapClickEffectiveMode];
++    const BOOL sdl = !GLFW_invoke_MouseButton && CallbackBridge_sdlWindowPtr() != NULL;
++    // The upstream smart-tap hook handles SDL MouseButtonInfo, not a GLFW
++    // button 199. On GLFW (including 26.2), Auto becomes a real attack click.
++    const int button = AirTapChooseButton(grabbed, sdl, [mode isEqualToString:@"auto"],
++        [mode isEqualToString:@"right"], GLFW_MOUSE_BUTTON_LEFT, GLFW_MOUSE_BUTTON_RIGHT,
++        TAP_UNIVERSAL_MARKER_GLFW);
++    if (!grabbed) [self sendTouchPoint:self.tapClickDownPoint withEvent:ACTION_DOWN];
++    // No dispatch delay or repeated action: deliver one complete click in order.
+     CallbackBridge_nativeSendMouseButton(button, 1, 0);
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+-        CallbackBridge_nativeSendMouseButton(button, 0, 0);
+-    });
++    CallbackBridge_nativeSendMouseButton(button, 0, 0);
++    if (self.shouldTriggerHaptic) [self.lightHaptic impactOccurred];
++    if (grabbed) [self airShowTapRing];
+     return YES;
+ }
+ 
+@@ -2624,15 +2678,7 @@ static btRawAXFunc btRawAXGet(void) {
+ }
+ 
+ - (void)surfaceOnClick:(UITapGestureRecognizer *)sender {
+-    if (sender.state == UIGestureRecognizerStateBegan || sender.state == UIGestureRecognizerStateEnded){
+-        if(self.shouldTriggerHaptic) {
+-            [self.lightHaptic impactOccurred];
+-        }
+-    }
+-
+-    // ★ [TAP-CLICK] 轻触即左键。这条判断独立于 shouldTriggerClick —— 后者在
+-    // “游戏内 + TouchController 模组”路径下不会被置位（touchesBegan 提前 return），
+-    // 导致轻触不生效、只有长按才发左键。新逻辑命中即 return，避免与旧分支重复发键。
++    // Quick tap and the legacy gesture share a recognizer, never a click.
+     if (sender.state == UIGestureRecognizerStateRecognized &&
+         [self handleTapClickIfQualified:sender]) {
+         return;
+@@ -2643,12 +2689,9 @@ static btRawAXFunc btRawAXGet(void) {
+     if (sender.state == UIGestureRecognizerStateRecognized) {
+         if (currentHotbarSlot == -1) {
+             if (!self.enableMouseGestures) return;
+-            CallbackBridge_nativeSendMouseButton(isGrabbing == JNI_TRUE ?
+-                GLFW_MOUSE_BUTTON_RIGHT : GLFW_MOUSE_BUTTON_LEFT, 1, 0);
+-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+-                CallbackBridge_nativeSendMouseButton(isGrabbing == JNI_TRUE ?
+-                    GLFW_MOUSE_BUTTON_RIGHT : GLFW_MOUSE_BUTTON_LEFT, 0, 0);
+-            });
++            const int button = isGrabbing == JNI_TRUE ? GLFW_MOUSE_BUTTON_RIGHT : GLFW_MOUSE_BUTTON_LEFT;
++            CallbackBridge_nativeSendMouseButton(button, 1, 0);
++            CallbackBridge_nativeSendMouseButton(button, 0, 0);
+         } else {
+             CallbackBridge_nativeSendKey(currentHotbarSlot, 0, 1, 0);
+             CallbackBridge_nativeSendKey(currentHotbarSlot, 0, 0, 0);
+@@ -2657,6 +2700,7 @@ static btRawAXFunc btRawAXGet(void) {
+ }
+ 
+ - (void)surfaceOnDoubleClick:(UITapGestureRecognizer *)sender {
++    if (self.airInputDetached || AirGameSceneInactive() || [self airTouchControllerOwnsWorld]) return;
+     if (sender.state == UIGestureRecognizerStateBegan || sender.state == UIGestureRecognizerStateEnded){
+         if(self.shouldTriggerHaptic) {
+             [self.lightHaptic impactOccurred];
+@@ -2731,40 +2775,40 @@ static btRawAXFunc btRawAXGet(void) {
+     }
+ }
+ 
++- (void)airReleaseNativeLongPress {
++    const int action = self.airNativeLongPressAction;
++    self.airNativeLongPressAction = 0;
++    if (action == 1) CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, 0, 0);
++    if (action == 2) CallbackBridge_nativeSendKey(GLFW_KEY_Q, 0, 0, 0);
++}
++
+ -(void)surfaceOnLongpress:(UILongPressGestureRecognizer *)sender
+ {
+-    if (sender.state == UIGestureRecognizerStateBegan || sender.state == UIGestureRecognizerStateEnded){
+-        if(self.shouldTriggerHaptic) {
+-            [self.mediumHaptic impactOccurred];
+-        }
+-    }
+-
+-    if (!self.slideableHotbar) {
+-        CGPoint location = [sender locationInView:self.rootView];
+-        CGFloat screenScale = UIScreen.mainScreen.scale;
+-        currentHotbarSlot = self.enableHotbarGestures ?
+-            callback_SurfaceViewController_touchHotbar(location.x * screenScale, location.y * screenScale) : -1;
+-    }
+-    if (sender.state == UIGestureRecognizerStateBegan) {
+-        self.shouldTriggerClick = NO;
+-        if (currentHotbarSlot == -1) {
+-
+-            if (self.enableMouseGestures)
++    switch (sender.state) {
++        case UIGestureRecognizerStateBegan: {
++            self.airTapConflicted = YES;
++            self.shouldTriggerClick = NO;
++            if (self.airInputDetached || AirGameSceneInactive() ||
++                [self airTouchControllerOwnsWorld]) return;
++            int slot = [self airHotbarSlotAtPoint:[sender locationInView:self.rootView]];
++            if (slot != -1) {
++                self.airNativeLongPressAction = 2;
++                CallbackBridge_nativeSendKey(GLFW_KEY_Q, 0, 1, 0);
++            } else if (self.enableMouseGestures) {
++                self.airNativeLongPressAction = 1;
+                 CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, 1, 0);
+-        } else {
+-            CallbackBridge_nativeSendKey(GLFW_KEY_Q, 0, 1, 0);
+-        }
+-    } else if (sender.state == UIGestureRecognizerStateChanged) {
+-    } else if (sender.state == UIGestureRecognizerStateCancelled
+-        || sender.state == UIGestureRecognizerStateFailed
+-            || sender.state == UIGestureRecognizerStateEnded)
+-    {
+-        if (currentHotbarSlot == -1) {
+-            if (self.enableMouseGestures)
+-                CallbackBridge_nativeSendMouseButton(GLFW_MOUSE_BUTTON_LEFT, 0, 0);
+-        } else {
+-            CallbackBridge_nativeSendKey(GLFW_KEY_Q, 0, 0, 0);
++            }
++            if (self.airNativeLongPressAction && self.shouldTriggerHaptic) {
++                [self.mediumHaptic impactOccurred];
++            }
++            break;
+         }
++        case UIGestureRecognizerStateCancelled:
++        case UIGestureRecognizerStateFailed:
++        case UIGestureRecognizerStateEnded:
++            [self airReleaseNativeLongPress];
++            break;
++        default: break;
+     }
+ }
+ 
+@@ -3477,6 +3521,17 @@ CALayer *Amethyst_SDL3RenderLayer(void) {
+ 
+ - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event
+ {
++    // Track the whole path, not just endpoints: a drag out and back is not a tap.
++    UITouch *tap = self.airTapTouch;
++    if (tap && self.tapClickDownValid && [touches containsObject:tap]) {
++        NSArray<UITouch *> *samples = [event coalescedTouchesForTouch:tap] ?: @[tap];
++        for (UITouch *sample in samples) {
++            CGPoint point = [sample locationInView:self.rootView];
++            double distance = AirTapDistanceSquared(point.x - self.tapClickDownPoint.x,
++                                                     point.y - self.tapClickDownPoint.y);
++            self.airTapPeakDistanceSquared = fmax(self.airTapPeakDistanceSquared, distance);
++        }
++    }
+     if (getPrefBool(@"control.mod_touch_enable")) {
+         NSInteger mode = [getPrefObject(@"control.mod_touch_mode") integerValue];
+ 
+@@ -3595,6 +3650,11 @@ CALayer *Amethyst_SDL3RenderLayer(void) {
+ 
+ - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event
+ {
++    UITouch *tap = self.airTapTouch;
++    if (tap && [touches containsObject:tap]) {
++        self.tapClickDownValid = NO;
++        self.airTapConflicted = YES;
++    }
+     // ★ [BT-MOUSE] 间接指针被取消：同样在任何 early-return 之前释放按键，避免卡住。
+     for (UITouch *touch in touches) {
+         if (touch.type == UITouchTypeIndirectPointer) {
+@@ -3709,6 +3769,9 @@ CALayer *Amethyst_SDL3RenderLayer(void) {
+ }
+ 
+ - (void)airResetInactiveInput {
++    self.airTapConflicted = YES;
++    self.airTapRing.alpha = 0.0;
++    [self airReleaseNativeLongPress];
+     [ControllerInput reset];
+     for (UIView *view in self.ctrlView.subviews) {
+         if ([view isKindOfClass:ControlJoystick.class]) [(ControlJoystick *)view resetInput];
+@@ -3716,6 +3779,9 @@ CALayer *Amethyst_SDL3RenderLayer(void) {
+ }
+ 
+ - (void)airDetachGameInput {
++    self.airTapConflicted = YES;
++    self.airTapRing.alpha = 0.0;
++    [self airReleaseNativeLongPress];
+     if (self.airInputDetached) return;
+     self.airInputDetached = YES;
+     [ControllerInput detach];
+diff --git a/Natives/input/AirWorldTap.h b/Natives/input/AirWorldTap.h
+new file mode 100644
+index 0000000..bc5df23
+--- /dev/null
++++ b/Natives/input/AirWorldTap.h
+@@ -0,0 +1,32 @@
++#ifndef AIR_WORLD_TAP_H
++#define AIR_WORLD_TAP_H
++
++#include <stdbool.h>
++#include <math.h>
++
++static inline double AirTapPositiveOr(double value, double fallback) {
++    return isfinite(value) && value > 0 ? value : fallback;
++}
++
++static inline double AirTapDistanceSquared(double x, double y) {
++    return isfinite(x) && isfinite(y) ? x*x + y*y : INFINITY;
++}
++
++static inline bool AirTapQualifies(bool valid, double peakSquared, double maxMove,
++                                   double elapsed, double maxDuration) {
++    return valid && isfinite(peakSquared) && peakSquared >= 0.0 &&
++        peakSquared <= maxMove * maxMove && elapsed >= 0.0 && elapsed <= maxDuration;
++}
++
++static inline bool AirTapUsesExternalTouch(bool grabbed, bool enabled, long mode) {
++    return grabbed && enabled && (mode == 1 || mode == 2);
++}
++
++static inline int AirTapChooseButton(bool grabbed, bool sdl, bool smart, bool use,
++                                     int attackButton, int useButton, int smartMarker) {
++    if (!grabbed) return attackButton;
++    if (use) return useButton;
++    return sdl && smart ? smartMarker : attackButton;
++}
++
++#endif
